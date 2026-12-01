@@ -1,24 +1,31 @@
-import { useRpc, useSettings } from "@getpaseo/plugin/client";
+import { useRpc, useSettings, type PluginSurfaceProps } from "@getpaseo/plugin/client";
 import type { SettingsInputHandle } from "@getpaseo/plugin/client/ui";
 import {
+  Modal,
   SettingsAction,
   SettingsCard,
   SettingsInput,
+  SettingsRow,
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
   useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { useRef, useState } from "react";
-import { Text } from "react-native";
-import { checkChainRpc } from "../shared/rpc";
+import { useEffect, useRef, useState } from "react";
+import { Pressable, Text, View } from "react-native";
+import { formatChain, parseChain, type FallbackTarget } from "../shared/handoff";
+import type { CatalogProvider } from "../shared/providers";
+import { checkChainRpc, providerCatalogRpc } from "../shared/rpc";
 import { MAX_HOPS_LIMIT, relaySettings, type Settings } from "../shared/settings";
 
 const HOP_OPTIONS = Array.from({ length: MAX_HOPS_LIMIT }, (_, index) => {
   const hops = index + 1;
   return { value: String(hops), label: hops === 1 ? "1 handoff" : `${hops} handoffs` };
 });
+
+/** Which account row the picker is editing, and which provider step it is on. */
+type Chooser = { index: number | null };
 
 /** One line naming chain entries a handoff could not use, or null when the chain looks fine. */
 function chainWarning(check: { unknown: string[]; unavailable: string[]; checked: boolean } | undefined): string | null {
@@ -29,22 +36,53 @@ function chainWarning(check: { unknown: string[]; unavailable: string[]; checked
   return parts.length > 0 ? parts.join(". ") : null;
 }
 
-export function RelaySettingsScreen() {
+function providerStatus(provider: CatalogProvider): string {
+  if (!provider.available) return "unavailable";
+  if (provider.spent) return "out of quota";
+  if (provider.remainingPct === null || provider.remainingPct < 1) return "usage unknown";
+  return `${Math.round(provider.remainingPct)}% left`;
+}
+
+function providerHint(provider: CatalogProvider): string {
+  const models =
+    provider.models.length === 0
+      ? "default model only"
+      : `${provider.models.length} model${provider.models.length === 1 ? "" : "s"}`;
+  return `${providerStatus(provider)} · ${models}`;
+}
+
+export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   const settings = useSettings(relaySettings);
   const checkChain = useRpc(checkChainRpc);
+  const providerCatalog = useRpc(providerCatalogRpc);
   const toast = useToast();
   const chain = useRef<SettingsInputHandle>(null);
   const note = useRef<SettingsInputHandle>(null);
   const [edited, setEdited] = useState(false);
+  const [rows, setRows] = useState<FallbackTarget[]>([]);
+  const [chooser, setChooser] = useState<Chooser | null>(null);
 
   const savedChain = settings.status === "ready" ? settings.values.fallbackChain : "";
   const switching = settings.status === "ready" && settings.values.autoSwitch;
+  const revision = settings.status === "ready" ? settings.revision : null;
+
   const check = useQuery({
     queryKey: ["quota-relay", "check-chain", savedChain],
     queryFn: () => checkChain({ chain: savedChain }),
     enabled: switching && savedChain.trim().length > 0,
     staleTime: 5 * 60_000,
   });
+  const catalog = useQuery({
+    queryKey: ["quota-relay", "providers"],
+    queryFn: () => providerCatalog({}),
+    enabled: switching,
+    staleTime: 5 * 60_000,
+  });
+
+  // Populate the list once settings arrive, and again after a save. Unsaved edits win.
+  useEffect(() => {
+    if (settings.status === "ready" && !edited) setRows(parseChain(settings.values.fallbackChain));
+  }, [settings.status, revision, edited]);
 
   if (settings.status !== "ready") {
     return (
@@ -57,16 +95,133 @@ export function RelaySettingsScreen() {
   }
 
   const values = settings.values;
+  const buttonStyle = {
+    paddingVertical: 6,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    backgroundColor: theme.colors.surface2,
+  };
+  const buttonText = { color: theme.colors.foreground, fontSize: 13 };
+  const removeText = { color: theme.colors.statusDanger, fontSize: 13 };
   const save = async (patch: Partial<Settings>): Promise<boolean> => {
     const ok = await settings.save({ ...values, ...patch }, settings.revision);
     if (!ok) toast.show("Could not save. Reopen settings and try again.", { variant: "error" });
     return ok;
   };
 
+  const providers = catalog.data?.providers ?? [];
+  const byProvider = new Map(providers.map((provider) => [provider.provider, provider]));
+  const usedProviders = new Set(rows.map((row) => row.provider));
+  const pickerReady = catalog.data?.checked === true && providers.length > 0;
+  const catalogLoading = switching && catalog.isPending;
+  const catalogUnavailable =
+    catalog.isError || catalog.data?.checked === false || (pickerReady === false && catalog.data !== undefined);
+
+  const providerFor = (providerId: string): CatalogProvider =>
+    byProvider.get(providerId) ?? {
+      provider: providerId,
+      label: `${providerId} (not on this host)`,
+      available: false,
+      remainingPct: null,
+      spent: false,
+      models: [],
+    };
+
+  const accountLabel = (row: FallbackTarget): string => {
+    const provider = byProvider.get(row.provider);
+    const model = row.model
+      ? provider?.models.find((entry) => entry.id === row.model)?.label ?? `${row.model} (not listed)`
+      : "Default model";
+    return `${provider?.label ?? row.provider} · ${model}`;
+  };
+
+  const accountHint = (row: FallbackTarget, index: number): string => {
+    const provider = byProvider.get(row.provider);
+    const status = provider ? providerStatus(provider) : "not on this host";
+    return `Account ${index + 1}${index === 0 ? " · tried first" : ""} · ${status}`;
+  };
+
+  const anyEligible = providers.some((provider) => provider.available && !provider.spent);
+  const canAdd = providers.some(
+    (provider) => provider.available && !provider.spent && !usedProviders.has(provider.provider),
+  );
+  const addHint = canAdd
+    ? "Pick a provider and model. Only accounts with quota left, or relays with unknown usage, are offered."
+    : anyEligible
+      ? "Every account with quota left is already in the list."
+      : "No accounts with quota left are available right now.";
+
+  const orderOptions = rows.map((_, index) => ({
+    value: String(index + 1),
+    label: index === 0 ? "1 (first)" : String(index + 1),
+  }));
+
+  const chooserIndex = chooser?.index ?? null;
+  const chooserRow = chooserIndex !== null ? rows[chooserIndex] ?? null : null;
+  const chooserCurrentProvider = chooserRow?.provider ?? null;
+  const chooserCurrentModel = chooserRow?.model ?? null;
+  const usedByOthers = new Set(
+    rows.filter((_, index) => index !== chooserIndex).map((row) => row.provider),
+  );
+
+  const chooserProviders: CatalogProvider[] = [];
+  if (chooser) {
+    for (const provider of providers) {
+      if (provider.provider !== chooserCurrentProvider) {
+        if (!provider.available || provider.spent || usedByOthers.has(provider.provider)) continue;
+      }
+      chooserProviders.push(provider);
+    }
+    if (chooserCurrentProvider && !providers.some((provider) => provider.provider === chooserCurrentProvider)) {
+      chooserProviders.unshift(providerFor(chooserCurrentProvider));
+    }
+  }
+
+  const modelsFor = (provider: CatalogProvider) => {
+    const models = [...provider.models];
+    if (
+      provider.provider === chooserCurrentProvider &&
+      chooserCurrentModel &&
+      !models.some((model) => model.id === chooserCurrentModel)
+    ) {
+      models.push({ id: chooserCurrentModel, label: `${chooserCurrentModel} (not listed)`, isDefault: false });
+    }
+    return models;
+  };
+
+  const removeRow = (index: number) => {
+    setRows((current) => current.filter((_, at) => at !== index));
+    setEdited(true);
+  };
+
+  const moveRow = (from: number, to: number) => {
+    if (to < 0 || to >= rows.length || from === to) return;
+    setRows((current) => {
+      const next = [...current];
+      const [item] = next.splice(from, 1);
+      next.splice(to, 0, item);
+      return next;
+    });
+    setEdited(true);
+  };
+
+  const chooseModel = (provider: string, model: string | null) => {
+    if (!chooser) return;
+    const row = { provider, model };
+    setRows((current) =>
+      chooser.index === null ? [...current, row] : current.map((entry, index) => (index === chooser.index ? row : entry)),
+    );
+    setEdited(true);
+    setChooser(null);
+  };
+
   const saveText = async () => {
     const noteText = note.current?.getText().trim() ?? "";
+    const fallbackChain = pickerReady
+      ? formatChain(rows.filter((row) => row.provider.length > 0))
+      : chain.current?.getText().trim() ?? values.fallbackChain;
     const ok = await save({
-      fallbackChain: chain.current?.getText().trim() ?? values.fallbackChain,
+      fallbackChain,
       handoffNote: noteText.length > 0 ? noteText : null,
     });
     if (ok) {
@@ -102,15 +257,72 @@ export function RelaySettingsScreen() {
           />
           {values.autoSwitch ? (
             <>
-              <SettingsInput
-                ref={chain}
-                label="Accounts"
-                hint="Provider ids in order, comma separated. Add /model to pick a model. Accounts still out of quota are skipped."
-                error={edited ? null : chainWarning(check.data)}
-                initialValue={values.fallbackChain}
-                placeholder="claude-work, claude-personal, codex"
-                onChangeText={() => setEdited(true)}
-              />
+              {catalogLoading ? (
+                <SettingsInput
+                  label="Accounts"
+                  hint="Loading Paseo's providers and models…"
+                  initialValue=""
+                  disabled
+                  onChangeText={() => {}}
+                />
+              ) : pickerReady ? (
+                <>
+                  {rows.map((row, index) => (
+                    <View key={`${index}-${row.provider}`} style={{ gap: 8 }}>
+                      <SettingsRow label={accountLabel(row)} hint={accountHint(row, index)}>
+                        <View style={{ flexDirection: "row", gap: 8 }}>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Change ${accountLabel(row)}`}
+                            style={({ pressed }) => [buttonStyle, pressed ? { opacity: 0.7 } : null]}
+                            onPress={() => setChooser({ index })}
+                          >
+                            <Text style={buttonText}>Change</Text>
+                          </Pressable>
+                          <Pressable
+                            accessibilityRole="button"
+                            accessibilityLabel={`Remove account ${index + 1}`}
+                            style={({ pressed }) => [buttonStyle, pressed ? { opacity: 0.7 } : null]}
+                            onPress={() => removeRow(index)}
+                          >
+                            <Text style={removeText}>Remove</Text>
+                          </Pressable>
+                        </View>
+                      </SettingsRow>
+                      {rows.length > 1 ? (
+                        <SettingsSelect
+                          label="Order"
+                          hint="Lower numbers are tried first."
+                          value={String(index + 1)}
+                          options={orderOptions}
+                          onValueChange={(value) => moveRow(index, Number(value) - 1)}
+                        />
+                      ) : null}
+                    </View>
+                  ))}
+                  <SettingsAction
+                    label={rows.length === 0 ? "Add an account" : "Add another account"}
+                    hint={addHint}
+                    actionLabel="Add"
+                    disabled={!canAdd}
+                    onPress={() => setChooser({ index: null })}
+                  />
+                </>
+              ) : (
+                <SettingsInput
+                  ref={chain}
+                  label="Accounts"
+                  hint={
+                    catalogUnavailable
+                      ? "Paseo's provider list is unavailable; enter provider ids manually. Add /model to pick a model."
+                      : "Provider ids in order, comma separated. Add /model to pick a model. Accounts still out of quota are skipped."
+                  }
+                  error={edited ? null : chainWarning(check.data)}
+                  initialValue={values.fallbackChain}
+                  placeholder="claude-work, claude-personal, codex"
+                  onChangeText={() => setEdited(true)}
+                />
+              )}
               <SettingsInput
                 ref={note}
                 label="Extra instructions"
@@ -148,6 +360,46 @@ export function RelaySettingsScreen() {
           ) : null}
         </SettingsCard>
       </SettingsSection>
+
+      {chooser ? (
+        <Modal
+          title={chooser.index === null ? "Add an account" : "Change account"}
+          open
+          onOpenChange={(open) => {
+            if (!open) setChooser(null);
+          }}
+        >
+          <Modal.Content>
+            {chooserProviders.map((provider) => {
+              const current = provider.provider === chooserCurrentProvider;
+              return (
+                <SettingsSection
+                  key={provider.provider}
+                  title={`${provider.label}${current ? " · current" : ""}`}
+                >
+                  <SettingsCard>
+                    <SettingsAction
+                      label={`Default model${current && chooserCurrentModel === null ? " (current)" : ""}`}
+                      hint={providerHint(provider)}
+                      actionLabel="Use"
+                      onPress={() => chooseModel(provider.provider, null)}
+                    />
+                    {modelsFor(provider).map((model) => (
+                      <SettingsAction
+                        key={model.id}
+                        label={`${model.label}${current && chooserCurrentModel === model.id ? " (current)" : ""}`}
+                        hint={model.isDefault ? "Default model" : model.id}
+                        actionLabel="Use"
+                        onPress={() => chooseModel(provider.provider, model.id)}
+                      />
+                    ))}
+                  </SettingsCard>
+                </SettingsSection>
+              );
+            })}
+          </Modal.Content>
+        </Modal>
+      ) : null}
     </>
   );
 }

@@ -22,14 +22,13 @@ under its project and current session name, with the time it will continue. You 
 or cancel.
 
 To move tasks to another account instead of waiting, open **Settings → Quota Relay**, turn on
-**Switch account instead of waiting**, and list your accounts in order:
+**Switch account instead of waiting**, and add accounts in the order to try. Each account is
+chosen from Paseo's providers and models. Only providers with quota left, or relays that don't
+report usage, are offered. Paseo reports usage per provider, so an account with room keeps all of
+its models selectable.
 
-```
-claude-work, claude-personal, codex
-```
-
-Use the provider ids Paseo shows. Add `/model` to pick a model, as in `codex/gpt-5`. The settings
-screen warns you about entries this host doesn't have.
+If Paseo's provider list can't be read, the same field accepts the text form: provider ids in
+order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
 
 ## How it behaves
 

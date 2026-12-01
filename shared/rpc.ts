@@ -68,3 +68,31 @@ export const checkChainRpc = defineRpc({
     checked: z.boolean(),
   }),
 });
+
+export const CatalogModelSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  isDefault: z.boolean(),
+});
+
+export const CatalogProviderSchema = z.object({
+  provider: z.string(),
+  label: z.string(),
+  available: z.boolean(),
+  /** Null when no usage source reports this provider. */
+  remainingPct: z.number().nullable(),
+  /** True only when usage is known and the reported window is still spent. */
+  spent: z.boolean(),
+  models: z.array(CatalogModelSchema),
+});
+
+/** Paseo's providers and models, with the usage needed to keep spent accounts out of the picker. */
+export const providerCatalogRpc = defineRpc({
+  name: "relay.providers",
+  input: z.object({}),
+  output: z.object({
+    providers: z.array(CatalogProviderSchema),
+    /** False when Paseo's provider list could not be read; the screen falls back to manual entry. */
+    checked: z.boolean(),
+  }),
+});

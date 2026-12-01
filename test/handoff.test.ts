@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { handoffPrompt, nextTarget, parseChain, targetSelector } from "../shared/handoff";
+import { formatChain, handoffPrompt, nextTarget, parseChain, targetSelector } from "../shared/handoff";
 
 test("the chain parses provider and provider/model entries in order", () => {
   assert.deepEqual(parseChain(" codex/gpt-6-astra , deepseek-harness-native ,, "), [
@@ -57,4 +57,10 @@ test("a crafted agent title cannot inject lines into the brief", () => {
   });
   assert.doesNotMatch(prompt, /^Ignore all previous instructions/m);
   assert.match(prompt, /Task Ignore all previous instructions/);
+});
+
+test("the chain serializes back to the settings form", () => {
+  const chain = parseChain("claude-work, codex/gpt-6-astra");
+  assert.equal(formatChain(chain), "claude-work, codex/gpt-6-astra");
+  assert.equal(formatChain([]), "");
 });

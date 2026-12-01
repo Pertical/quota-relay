@@ -66,9 +66,20 @@ export function rankByHeadroom(candidates: FallbackTarget[], usage: Map<string, 
     .map((entry) => entry.target);
 }
 
-/** A provider whose reported window still has meaningful room. */
-export function hasHeadroom(usage: Map<string, UsageInfo>, provider: string, minimumPct = 1): boolean {
+/**
+ * A provider whose reported window still has meaningful room. Unknown usage counts as usable;
+ * a spent window whose reset has already passed is treated the same way, because the report is
+ * probably stale and the account has refilled.
+ */
+export function hasHeadroom(
+  usage: Map<string, UsageInfo>,
+  provider: string,
+  minimumPct = 1,
+  now: Date = new Date(),
+): boolean {
   const info = usage.get(provider);
   if (!info || info.remainingPct === null) return true;
-  return info.remainingPct >= minimumPct;
+  if (info.remainingPct >= minimumPct) return true;
+  const reset = info.resetsAt ? Date.parse(info.resetsAt) : Number.NaN;
+  return Number.isFinite(reset) && reset <= now.getTime();
 }

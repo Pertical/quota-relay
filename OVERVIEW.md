@@ -21,15 +21,16 @@ Nothing is required to resume after a limit. The Quota Relay screen lists waitin
 project and current session name, with **Resume now** and **Cancel**.
 
 To switch accounts, open the plugin's settings, turn on **Switch account instead of waiting**, and
-list your accounts in order, for example `claude-work, claude-personal, codex`. The settings
-screen warns about entries this host does not have.
+add accounts in the order to try. Each account is picked from Paseo's providers and models. Only
+providers with quota left, or relays that do not report usage, are offered.
 
 ## Settings
 
 - **Automatic resumes**: the master switch.
 - **Switch account instead of waiting**: start a new agent on the next account that is not out of
   quota. This spends that account's tokens.
-- **Accounts**: the order to try. Add `/model` to an entry to pick a model.
+- **Accounts**: the order to try, picked from Paseo's providers and models. A provider known to be
+  out of quota is not offered; one without usage data stays selectable.
 - **Maximum handoffs per task**: how many times one task may move.
 - **Prefer the account with the most quota left**: pick by Paseo's usage data instead of list order.
 - **Include the stopped agent's last message**: off by default.

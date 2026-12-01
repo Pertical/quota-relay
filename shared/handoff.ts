@@ -75,6 +75,11 @@ export function targetSelector(target: FallbackTarget): string {
   return target.model ? `${target.provider}/${target.model}` : target.provider;
 }
 
+/** Writes targets back to the comma-separated settings form. */
+export function formatChain(targets: readonly FallbackTarget[]): string {
+  return targets.map(targetSelector).join(", ");
+}
+
 const MAX_REQUEST_CHARS = 700;
 const MAX_REQUESTS = 3;
 const MAX_TOTAL_REQUEST_CHARS = 2_000;

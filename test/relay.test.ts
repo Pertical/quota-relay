@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cancelRpc, checkChainRpc, listRpc, resumeNowRpc } from "../shared/rpc";
+import { cancelRpc, checkChainRpc, listRpc, providerCatalogRpc, resumeNowRpc } from "../shared/rpc";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -159,7 +159,7 @@ test("chain entries are checked against the daemon's providers", () => {
 test("every RPC name is valid for Paseo (lowercase, digits, dot, dash, underscore)", () => {
   // Paseo's SDK rejects a contract whose name contains an uppercase letter at load time, which
   // takes the whole plugin down. This is cheaper than discovering it from a failed load.
-  for (const contract of [listRpc, cancelRpc, resumeNowRpc, checkChainRpc]) {
+  for (const contract of [listRpc, cancelRpc, resumeNowRpc, checkChainRpc, providerCatalogRpc]) {
     assert.match(contract.name, /^[a-z][a-z0-9._-]*$/, contract.name);
   }
 });

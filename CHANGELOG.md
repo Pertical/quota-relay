@@ -7,6 +7,9 @@
   the plugin reads the live name when the list is shown, so renames are reflected, and records it
   when a resume is sent. Waiting sessions are grouped under their project, so several sessions in
   one project stay distinguishable. History rows saved without a name are filled in too.
+- Switch-account targets are picked from Paseo's providers and models instead of typed by hand.
+  Providers known to be out of quota are filtered out; relays that report no usage stay
+  selectable, and existing entries remain visible so they can be replaced.
 
 ## 0.1.0
 

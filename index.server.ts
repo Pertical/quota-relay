@@ -1,11 +1,21 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createEngine, type EngineApi, type WaitingJob } from "./server/engine";
+import { buildProviderCatalog } from "./shared/providers";
 import { checkChain, parseChain } from "./shared/handoff";
-import { cancelRpc, checkChainRpc, listRpc, resumeNowRpc } from "./shared/rpc";
+import { cancelRpc, checkChainRpc, listRpc, providerCatalogRpc, resumeNowRpc } from "./shared/rpc";
+import { parseUsage, type UsageInfo } from "./shared/usage";
 import { relaySettings, type Settings } from "./shared/settings";
 
 /** How often a due resume is attempted. An empty schedule costs one in-memory check. */
 const TICK_MS = 30_000;
+
+/** Logs never echo provider text; it can carry request, org or key context. */
+const codeOf = (error: unknown): string => {
+  const value = error as { code?: unknown; name?: unknown };
+  if (typeof value?.code === "string") return value.code.slice(0, 60);
+  if (typeof value?.name === "string") return value.name.slice(0, 60);
+  return "error";
+};
 
 const view = (job: WaitingJob) => ({
   agentId: job.agentId,
@@ -82,6 +92,31 @@ export default function contribute(server: PluginServerContext) {
     } catch {
       return { unknown: [], unavailable: [], checked: false };
     }
+  });
+
+  server.handle(providerCatalogRpc, async (_input, context) => {
+    remember(context.paseo);
+    let entries;
+    try {
+      entries = (await context.paseo.providers.snapshot({})).entries;
+    } catch (error) {
+      console.error("[quota-relay] could not read provider catalog", codeOf(error));
+      return { providers: [], checked: false };
+    }
+
+    // Usage is only a filter here: a failed or slow read leaves every account selectable.
+    let usage = new Map<string, UsageInfo>();
+    try {
+      const payload = await Promise.race([
+        context.paseo.providers.listUsage({}),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 3_000)),
+      ]);
+      usage = parseUsage(payload);
+    } catch (error) {
+      console.error("[quota-relay] could not read usage; every account stays selectable", codeOf(error));
+    }
+
+    return { providers: buildProviderCatalog(entries, usage, new Date()), checked: true };
   });
 
   const timer = setInterval(() => {

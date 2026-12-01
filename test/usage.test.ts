@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parseUsage, rankByHeadroom } from "../shared/usage";
+import { hasHeadroom, parseUsage, rankByHeadroom } from "../shared/usage";
 
 const payload = {
   fetchedAt: "2026-11-25T03:00:00.000Z",
@@ -44,4 +44,22 @@ test("with no usage data the chain order is preserved", () => {
 test("a malformed payload is ignored rather than trusted", () => {
   assert.equal(parseUsage(null).size, 0);
   assert.equal(parseUsage({ providers: "nope" }).size, 0);
+});
+
+test("a spent window blocks selection until its reset passes", () => {
+  const now = new Date("2026-11-25T03:00:00.000Z");
+  const usage = new Map([
+    ["spent", { remainingPct: 0, resetsAt: "2026-11-25T05:00:00.000Z" }],
+    ["refilled", { remainingPct: 0, resetsAt: "2026-11-25T02:00:00.000Z" }],
+    ["empty", { remainingPct: 0, resetsAt: null }],
+    ["unknown", { remainingPct: null, resetsAt: null }],
+    ["healthy", { remainingPct: 42, resetsAt: "2026-11-25T05:00:00.000Z" }],
+  ]);
+
+  assert.equal(hasHeadroom(usage, "spent", 1, now), false);
+  assert.equal(hasHeadroom(usage, "refilled", 1, now), true, "a passed reset is stale, not spent");
+  assert.equal(hasHeadroom(usage, "empty", 1, now), false, "a zero balance without a reset stays spent");
+  assert.equal(hasHeadroom(usage, "unknown", 1, now), true);
+  assert.equal(hasHeadroom(usage, "healthy", 1, now), true);
+  assert.equal(hasHeadroom(new Map(), "missing", 1, now), true);
 });
