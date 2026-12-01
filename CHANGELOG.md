@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- The waiting list shows each session's current Paseo name and project instead of a short agent
+  id. A session often has no title when it stops at a limit, and Paseo titles it moments later;
+  the plugin reads the live name when the list is shown, so renames are reflected, and records it
+  when a resume is sent. Waiting sessions are grouped under their project, so several sessions in
+  one project stay distinguishable. History rows saved without a name are filled in too.
+
 ## 0.1.0
 
 First public release.

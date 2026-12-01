@@ -1,6 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { createEngine, type EngineApi } from "./server/engine";
-import type { Job } from "./server/jobs";
+import { createEngine, type EngineApi, type WaitingJob } from "./server/engine";
 import { checkChain, parseChain } from "./shared/handoff";
 import { cancelRpc, checkChainRpc, listRpc, resumeNowRpc } from "./shared/rpc";
 import { relaySettings, type Settings } from "./shared/settings";
@@ -8,10 +7,11 @@ import { relaySettings, type Settings } from "./shared/settings";
 /** How often a due resume is attempted. An empty schedule costs one in-memory check. */
 const TICK_MS = 30_000;
 
-const view = (job: Job) => ({
+const view = (job: WaitingJob) => ({
   agentId: job.agentId,
   provider: job.provider,
   title: job.title,
+  projectName: job.projectName,
   kind: job.kind,
   handoffAgentId: job.handoffAgentId,
   dueAt: job.dueAt,
@@ -46,7 +46,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(listRpc, async (_input, context) => {
     remember(context.paseo);
-    const { jobs, accounts, history } = await engine.list();
+    const { jobs, accounts, history } = await engine.list(context.paseo);
     const now = Date.now();
     return {
       jobs: jobs.map(view),

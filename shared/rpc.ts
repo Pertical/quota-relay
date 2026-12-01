@@ -4,13 +4,18 @@ import { z } from "zod";
 export const JobViewSchema = z.object({
   agentId: z.string(),
   provider: z.string(),
+  /** The session name Paseo displays, which is its workspace name. */
   title: z.string().nullable(),
+  /** The project Paseo shows for this session, so same-project sessions can be grouped. */
+  projectName: z.string().nullable(),
   kind: z.enum(["resume", "handoff", "confirm"]),
   handoffAgentId: z.string().nullable(),
   dueAt: z.string(),
   attempts: z.number().int().nonnegative(),
   status: z.enum(["pending", "sent"]),
 });
+
+export type JobView = z.infer<typeof JobViewSchema>;
 
 export const AccountViewSchema = z.object({
   provider: z.string(),

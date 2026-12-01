@@ -11,8 +11,15 @@ import { readAccounts, writeAccounts } from "./accounts-store";
 /** Only the parts of the SDK this plugin uses. */
 export interface EngineApi {
   agents: {
+    /** Every agent Paseo knows, used to read the names and projects it shows. Older hosts may not provide it. */
+    list?(options?: { timeout?: number }): Promise<{
+      entries?: Array<{
+        agent?: { id?: unknown; title?: unknown } | null;
+        project?: { projectName?: unknown; workspaceName?: unknown } | null;
+      } | null>;
+    } | null>;
     ref(agentId: string): {
-      refresh(): Promise<{ agent: AgentSnapshot } | null>;
+      refresh(): Promise<AgentRefresh | null>;
       send(text: string): Promise<void>;
       timeline: {
         refetch(options: { direction: "tail"; limit: number; wholeTurns?: boolean }): Promise<{ entries?: unknown[] } | null>;
@@ -43,6 +50,29 @@ export interface AgentSnapshot {
   lastUserMessageAt?: string | null;
   title?: string | null;
   provider?: string | null;
+}
+
+/** The part of the SDK the waiting list needs to read the names and projects Paseo shows. */
+export interface AgentNamesApi {
+  agents: Pick<EngineApi["agents"], "list">;
+}
+
+/** What a refresh reports: the agent, and the workspace placement Paseo names it by. */
+export interface AgentRefresh {
+  agent: AgentSnapshot;
+  project?: { workspaceName?: unknown } | null;
+}
+
+/** The live Paseo values the waiting list uses, keyed by agent id. */
+export interface LiveAgent {
+  displayName: string | null;
+  projectName: string | null;
+}
+
+/** A stored job plus the live session name and project Paseo shows for it. */
+export interface WaitingJob extends Job {
+  /** The inherited `title` is the session name Paseo displays, not the agent's first line. */
+  projectName: string | null;
 }
 
 export type { Settings };
@@ -103,6 +133,17 @@ const codeOf = (error: unknown): string => {
   if (typeof value?.name === "string") return value.name.slice(0, 60);
   return "error";
 };
+
+/**
+ * Paseo displays a session by its workspace name; the agent title is text generated from the
+ * first user message. Fall back to that title only when this host does not report a workspace.
+ */
+function sessionDisplayName(workspaceName: unknown, agentTitle: unknown): string | null {
+  for (const value of [workspaceName, agentTitle]) {
+    if (typeof value === "string" && value.trim()) return value;
+  }
+  return null;
+}
 
 interface TurnContext {
   user: string[];
@@ -515,13 +556,14 @@ export function createEngine(
         // A shared reset must not turn into a burst: each account sends at most N per tick.
         if ((perAccount.get(job.provider) ?? 0) >= PER_ACCOUNT_PER_TICK) continue;
 
-        let snapshot: AgentSnapshot | null = null;
+        let refreshed: AgentRefresh | null = null;
         try {
-          snapshot = (await api.agents.ref(job.agentId).refresh())?.agent ?? null;
+          refreshed = await api.agents.ref(job.agentId).refresh();
         } catch (error) {
           console.error(`[quota-relay] could not refresh ${job.agentId}`, codeOf(error));
           continue;
         }
+        const snapshot = refreshed?.agent ?? null;
         if (!snapshot || snapshot.archivedAt) {
           await cancel(job.agentId);
           continue;
@@ -533,6 +575,8 @@ export function createEngine(
           await cancel(job.agentId);
           continue;
         }
+        // Paseo may name a session after the stop that scheduled this row. Keep that name.
+        const liveTitle = sessionDisplayName(refreshed?.project?.workspaceName, snapshot.title);
 
         // A cancel or re-plan may have landed while this loop awaited; never send for a stale row.
         const live = (await jobs()).find(
@@ -566,6 +610,8 @@ export function createEngine(
             (entry) => entry.agentId === job.agentId && entry.dueAt === job.dueAt && entry.status === "pending",
           );
           if (!target) return;
+          // A rename is the current displayed name; keep it for the history row we are about to write.
+          if (liveTitle && target.title !== liveTitle) target.title = liveTitle;
           target.status = "sent";
           target.sentAt = new Date().toISOString();
           target.attempts += 1;
@@ -573,7 +619,7 @@ export function createEngine(
           await record({
             at: target.sentAt,
             agentId: job.agentId,
-            title: job.title,
+            title: target.title,
             provider: job.provider,
             outcome: "resumed",
             detail: null,
@@ -586,8 +632,48 @@ export function createEngine(
     }
   }
 
-  async function list(): Promise<{ jobs: Job[]; accounts: Accounts; history: HistoryEntry[] }> {
-    return { jobs: await jobs(), accounts: await accounts(), history: await history() };
+  /**
+   * The names and projects Paseo currently shows for its agents. A limit often lands before Paseo
+   * has titled the session, so a task saved then carries no title; the live list has the name by
+   * the time a waiting row is read. A failed read is not fatal: stored titles remain.
+   */
+  async function liveAgents(api: AgentNamesApi): Promise<Map<string, LiveAgent>> {
+    const agents = new Map<string, LiveAgent>();
+    if (!api.agents.list) return agents;
+    try {
+      const result = await api.agents.list({ timeout: 2_000 });
+      for (const entry of result?.entries ?? []) {
+        const id = entry?.agent?.id;
+        if (typeof id !== "string") continue;
+        const projectName = entry?.project?.projectName;
+        agents.set(id, {
+          displayName: sessionDisplayName(entry?.project?.workspaceName, entry?.agent?.title),
+          projectName: typeof projectName === "string" && projectName.trim() ? projectName : null,
+        });
+      }
+    } catch (error) {
+      console.error("[quota-relay] could not read agent names; keeping stored titles", codeOf(error));
+    }
+    return agents;
+  }
+
+  async function list(api?: AgentNamesApi): Promise<{ jobs: WaitingJob[]; accounts: Accounts; history: HistoryEntry[] }> {
+    const current = await jobs();
+    const live = api ? await liveAgents(api) : new Map<string, LiveAgent>();
+    return {
+      // The waiting list names the session as Paseo shows it now, not as it was at the stop.
+      jobs: current.map((job) => {
+        const agent = live.get(job.agentId);
+        // A live session with no name is not a reason to resurrect the old one.
+        return { ...job, title: agent ? agent.displayName : job.title, projectName: agent?.projectName ?? null };
+      }),
+      accounts: await accounts(),
+      // History shows the name Paseo uses now, falling back to the name saved with the outcome.
+      history: (await history()).map((entry) => {
+        const title = live.get(entry.agentId)?.displayName ?? entry.title;
+        return title === entry.title ? entry : { ...entry, title };
+      }),
+    };
   }
 
   async function cancel(agentId: string): Promise<boolean> {
@@ -609,12 +695,13 @@ export function createEngine(
     const job = (await jobs()).find((entry) => entry.agentId === agentId && entry.status === "pending");
     if (!job) return { ok: false, error: "Nothing is scheduled for this agent" };
 
-    let snapshot: AgentSnapshot | null = null;
+    let refreshed: AgentRefresh | null = null;
     try {
-      snapshot = (await api.agents.ref(agentId).refresh())?.agent ?? null;
+      refreshed = await api.agents.ref(agentId).refresh();
     } catch {
       return { ok: false, error: "Could not read the agent" };
     }
+    const snapshot = refreshed?.agent ?? null;
     if (!snapshot || snapshot.archivedAt) {
       await cancel(agentId);
       return { ok: false, error: "The agent is gone" };
@@ -624,6 +711,8 @@ export function createEngine(
       await cancel(agentId);
       return { ok: false, error: "You replied to this agent since the stop" };
     }
+
+    const liveTitle = sessionDisplayName(refreshed?.project?.workspaceName, snapshot.title);
 
     try {
       await api.agents.ref(agentId).send(DEFAULT_PROMPT);
@@ -635,6 +724,7 @@ export function createEngine(
       const list = await jobs();
       const target = list.find((entry) => entry.agentId === agentId && entry.status === "pending");
       if (!target) return;
+      if (liveTitle && target.title !== liveTitle) target.title = liveTitle;
       target.status = "sent";
       target.sentAt = new Date().toISOString();
       target.attempts += 1;

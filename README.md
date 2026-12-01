@@ -17,8 +17,9 @@ Requires Paseo 0.17 or newer, with plugins enabled in **Settings → Plugins**.
 
 ## Use
 
-Nothing to set up. When an agent hits a usage limit, it appears under **Quota Relay** in the
-sidebar with the time it will continue. You can resume it now or cancel.
+Nothing to set up. When an agent hits a usage limit, it appears in the **Quota Relay** screen
+under its project and current session name, with the time it will continue. You can resume it now
+or cancel.
 
 To move tasks to another account instead of waiting, open **Settings → Quota Relay**, turn on
 **Switch account instead of waiting**, and list your accounts in order:

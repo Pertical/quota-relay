@@ -17,8 +17,8 @@ continues after two minutes, and the task never moves to another account.
 
 ## Setup
 
-Nothing is required to resume after a limit. The sidebar row lists waiting agents, with
-**Resume now** and **Cancel**.
+Nothing is required to resume after a limit. The Quota Relay screen lists waiting agents by
+project and current session name, with **Resume now** and **Cancel**.
 
 To switch accounts, open the plugin's settings, turn on **Switch account instead of waiting**, and
 list your accounts in order, for example `claude-work, claude-personal, codex`. The settings

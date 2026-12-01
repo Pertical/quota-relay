@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEngine, type EngineApi, type Settings } from "../server/engine";
+import { appendHistory } from "../server/history";
 import { readJobs, writeJobs, type Job } from "../server/jobs";
 
 /** A timeline entry in the shape Paseo sends: the item nested under `item`, the turn beside it. */
@@ -446,13 +447,21 @@ test("by default the brief carries the user's request but not the agent's output
 
 const fakeApi = (options: {
   snapshot?: Record<string, unknown>;
+  project?: Record<string, unknown> | null;
   entries?: unknown[];
   sent?: string[];
   created?: string[];
+  names?: Array<{ id: string; title: string | null; workspaceName?: string | null; projectName?: string | null }>;
 }): EngineApi => ({
   agents: {
+    list: async () => ({
+      entries: (options.names ?? []).map(({ id, title, workspaceName, projectName }) => ({
+        agent: { id, title },
+        project: projectName || workspaceName ? { projectName, workspaceName } : null,
+      })),
+    }),
     ref: () => ({
-      refresh: async () => ({ agent: options.snapshot ?? { status: "idle", lastUserMessageAt: null } }),
+      refresh: async () => ({ agent: options.snapshot ?? { status: "idle", lastUserMessageAt: null }, project: options.project ?? null }),
       send: async (text: string) => {
         options.sent?.push(text);
       },
@@ -592,4 +601,108 @@ test("rebalance sends the task to the account with the most quota left", async (
   });
 
   assert.deepEqual(created, ["codex"], "codex has the most headroom");
+});
+
+test("the waiting list shows the session name Paseo currently displays", async () => {
+  const path = join(dir, "titles.json");
+  await writeJobs(
+    [
+      job({ agentId: "agent-untitled", title: null }),
+      job({ agentId: "agent-renamed", title: "Old name" }),
+      job({ agentId: "agent-fallback", title: null }),
+    ],
+    path,
+  );
+  const api = fakeApi({
+    names: [
+      {
+        id: "agent-untitled",
+        title: "We should plan the spring release, starting with the",
+        workspaceName: "Plan the spring release",
+        projectName: "Release Planning",
+      },
+      {
+        id: "agent-renamed",
+        title: "Generated first line",
+        workspaceName: "New name",
+        projectName: "quota-relay",
+      },
+      { id: "agent-fallback", title: "Fallback agent title", projectName: "Reference" },
+    ],
+  });
+  await appendHistory(
+    [
+      {
+        at: new Date().toISOString(),
+        agentId: "agent-untitled",
+        title: "We should plan the spring release, starting with the",
+        provider: "claude",
+        outcome: "resumed",
+        detail: null,
+      },
+    ],
+    `${path}.history`,
+  );
+  const engine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  const { jobs, history } = await engine.list(api);
+
+  assert.deepEqual(
+    jobs.map((entry) => entry.title),
+    ["Plan the spring release", "New name", "Fallback agent title"],
+    "the workspace name is what Paseo displays; the agent title is only a fallback",
+  );
+  assert.deepEqual(
+    jobs.map((entry) => entry.projectName),
+    ["Release Planning", "quota-relay", "Reference"],
+  );
+  assert.equal(history[0].title, "Plan the spring release", "history follows the live name");
+  assert.deepEqual(
+    (await readJobs(path)).map((entry) => entry.title),
+    [null, "Old name", null],
+    "a read must not rewrite the stored rows",
+  );
+});
+
+test("a name read that fails keeps the stored title", async () => {
+  const path = join(dir, "titles-fail.json");
+  await writeJobs([job({ title: "Stored name" })], path);
+  const api = fakeApi({});
+  const failing = { ...api, agents: { ...api.agents, list: async () => { throw new Error("offline"); } } };
+  const engine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  const { jobs } = await engine.list(failing);
+
+  assert.equal(jobs[0].title, "Stored name");
+  assert.equal(jobs[0].projectName, null);
+});
+
+test("a resume records the session name Paseo shows", async () => {
+  const path = join(dir, "titles-send.json");
+  await writeJobs([job({ title: null })], path);
+  const sent: string[] = [];
+  const api = fakeApi({
+    snapshot: { status: "idle", lastUserMessageAt: null, title: "Generated first line" },
+    project: { workspaceName: "Plan the spring release" },
+    sent,
+  });
+  const engine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 1);
+  assert.equal((await readJobs(path))[0].title, "Plan the spring release");
+  assert.equal((await engine.list()).history[0].title, "Plan the spring release");
 });
