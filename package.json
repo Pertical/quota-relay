@@ -1,6 +1,6 @@
 {
   "name": "quota-relay",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Keeps agents working when a subscription runs out: resumes after the reset, or moves the task to another account with quota left.",
   "license": "MIT",
   "repository": {

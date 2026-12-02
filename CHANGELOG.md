@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
 
 - The waiting list shows each session's current Paseo name and project instead of a short agent
   id. A session often has no title when it stops at a limit, and Paseo titles it moments later;
