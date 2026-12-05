@@ -27,6 +27,11 @@ export const JobSchema = z.object({
   attempts: z.number().int().nonnegative().default(0),
   status: z.enum(["pending", "sent"]).default("pending"),
   sentAt: z.string().nullable().default(null),
+  /**
+   * When the original session was sent back to review the replacement, or null. The review turn's
+   * completion is what archives the replacement chain.
+   */
+  returnedAt: z.string().nullable().default(null),
 });
 
 export type Job = z.output<typeof JobSchema>;

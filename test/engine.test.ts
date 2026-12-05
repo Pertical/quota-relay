@@ -21,6 +21,7 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   maxHops: 1,
   handoffIncludeLastMessage: false,
   rebalance: false,
+  reclaimAfterReset: false,
   ...over,
 });
 
@@ -35,6 +36,7 @@ const job = (over: Partial<Job> = {}): Job => ({
   attempts: 0,
   status: "pending",
   sentAt: null,
+  returnedAt: null,
   ...over,
 });
 

@@ -193,3 +193,49 @@ export function handoffPrompt(input: HandoffInput): string {
 }
 
 export const chainSchema = z.string().max(400).default("");
+
+export interface ReturnInput {
+  /** The replacement that did the work while the source was out. */
+  replacementProvider: string | null;
+  replacementTitle: string | null;
+  /** The replacement's working directory, so its edited paths can be shown relative to it. */
+  cwd?: string | null;
+  /** Files the replacement edited, so the source looks there first. */
+  files: string[];
+  /** The replacement's last message, only when the user opted in. */
+  lastAssistant: string | null;
+}
+
+/**
+ * The prompt that sends the original session back to its task after its account has quota again.
+ * The source cannot see the replacement's conversation, so it reviews the working tree and the
+ * files the replacement edited. It is told not to redo that work and that the replacement will be
+ * archived after this turn.
+ */
+export function returnPrompt(input: ReturnInput): string {
+  const lines: string[] = [];
+  const who = `${inline(input.replacementTitle ?? "untitled", 120)} on ${input.replacementProvider ?? "another account"}`;
+  lines.push(
+    `Your account has quota again. While it was out, another agent (${who}) continued this task in the same ` +
+      "working directory. Its edits are already in the files; do not redo work that is already done.",
+  );
+  lines.push(
+    "Review the current state first: git status, git diff, and the files it edited. Keep the work that is " +
+      "correct and fit it into the task.",
+  );
+  if (input.cwd) lines.push(`The task is in ${inline(input.cwd, 300)}; continue from that directory.`);
+
+  const files = input.files.map((path) => inline(relativeTo(path, input.cwd), 200)).filter(Boolean);
+  if (files.length > 0) lines.push(`Files it edited:\n${files.map((path) => `- ${path}`).join("\n")}`);
+
+  if (input.lastAssistant) {
+    const last = redact(clip(input.lastAssistant, MAX_ASSISTANT_CHARS));
+    if (last) lines.push(`Where it stopped, its last message was:\n${last}`);
+  }
+
+  lines.push(
+    "Finish anything still missing, and report what you kept or changed. The replacement will be archived " +
+      "after this turn.",
+  );
+  return lines.join("\n\n");
+}

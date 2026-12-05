@@ -26,6 +26,12 @@ const schema = z.object({
    * replacement may run on another vendor, and that text can contain anything the agent saw.
    */
   handoffIncludeLastMessage: z.boolean().default(false),
+  /**
+   * When the stopped account's window resets, send the original session back to review the
+   * replacement's work, then archive the replacement chain. Off by default: it spends the
+   * original account's tokens and archives agents.
+   */
+  reclaimAfterReset: z.boolean().default(false),
 });
 
 export type Settings = z.output<typeof schema>;

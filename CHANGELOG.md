@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.3.0
+
+- **A handed-off task stays handed off.** After a handoff, a later turn on the stopped agent could
+  fall through the "already moved" check and replace its handoff record with a pending resume. The
+  original then appeared as a resumable session; clicking **Resume now** sent it the continue
+  prompt, and its next limit saw no handoff record and started a second replacement. Handoff records
+  are now never replaced by a resume row, a durable `quota-relay.handedOffTo` marker on the source
+  survives a dismissed record, overlapping turn events can only start one replacement, and
+  **Resume now** refuses a source that already moved. Stale resume rows from older versions are
+  dropped on the next tick, and the screen never shows one beside its handoff record.
+- **Return to the original session after its reset.** A new setting sends the original session back
+  when its account has quota again. It gets a review brief naming the replacement's provider, title
+  and edited files, and the working directory, so it can keep the replacement's progress and not
+  redo it. The replacement chain is archived only after the original's review turn completes, and
+  only while every replacement is idle. Archive is a soft delete; the replacement's history and the
+  files remain.
+- **Return now.** A handed-off card has a **Return** action for doing the same without waiting for
+  the reset. It works even when the automatic return setting is off.
+- The **Include the stopped agent's last message** switch now also controls whether a return brief
+  carries the replacement's last message.
+- History records **Returned to original** and **Replacement archived**.
+
 ## 0.2.0
 
 - The waiting list shows each session's current Paseo name and project instead of a short agent

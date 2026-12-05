@@ -1,6 +1,13 @@
 import { z } from "zod";
 
-export const HistoryOutcomeSchema = z.enum(["resumed", "handed-off", "gave-up", "cancelled"]);
+export const HistoryOutcomeSchema = z.enum([
+  "resumed",
+  "handed-off",
+  "returned",
+  "reclaimed",
+  "gave-up",
+  "cancelled",
+]);
 
 export const HistoryEntrySchema = z.object({
   at: z.string(),

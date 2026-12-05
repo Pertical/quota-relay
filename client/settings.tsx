@@ -345,6 +345,12 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                 onValueChange={(value) => void save({ maxHops: Number(value) })}
               />
               <SettingsSwitch
+                label="Return to the original session after its reset"
+                hint="Sends the original agent a review brief when its account has quota again, then archives the replacement. Off by default: it spends the original account's tokens."
+                value={values.reclaimAfterReset}
+                onValueChange={(reclaimAfterReset) => void save({ reclaimAfterReset })}
+              />
+              <SettingsSwitch
                 label="Prefer the account with the most quota left"
                 hint="Uses Paseo's usage data to pick among eligible accounts. Accounts without data keep their order."
                 value={values.rebalance}

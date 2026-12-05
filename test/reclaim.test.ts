@@ -1,0 +1,402 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import {
+  createEngine,
+  HANDED_OFF_KEY,
+  type EngineApi,
+  type Settings,
+  type TurnEvent,
+} from "../server/engine";
+import { readAccounts, writeAccounts } from "../server/accounts-store";
+import { readHistory } from "../server/history";
+import { readJobs, writeJobs, type Job } from "../server/jobs";
+
+const dir = mkdtempSync(join(tmpdir(), "quota-relay-reclaim-"));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+const settings = (over: Partial<Settings> = {}): Settings => ({
+  enabled: true,
+  autoSwitch: true,
+  fallbackChain: "claude, codex",
+  rebalance: false,
+  maxHops: 1,
+  handoffNote: null,
+  handoffIncludeLastMessage: false,
+  reclaimAfterReset: true,
+  ...over,
+});
+
+const entry = (item: Record<string, unknown>, turnId = "turn-1") => ({
+  provider: "claude",
+  turnId,
+  item,
+  timestamp: "",
+  seqStart: 0,
+  seqEnd: 0,
+});
+
+interface AgentState {
+  provider?: string;
+  title?: string | null;
+  status?: string;
+  archivedAt?: string | null;
+  lastUserMessageAt?: string | null;
+  cwd?: string | null;
+  entries?: unknown[];
+}
+
+/** A fake daemon whose agents have per-id state, plus the actions the engine takes. */
+function fakeApi(states: Record<string, AgentState>) {
+  const sent: Array<{ agentId: string; text: string }> = [];
+  const archived: string[] = [];
+  const metadata: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
+  const api: EngineApi = {
+    agents: {
+      ref: (agentId) => ({
+        refresh: async () => {
+          const state = states[agentId];
+          if (!state) return null;
+          return {
+            agent: {
+              provider: state.provider ?? "claude",
+              title: state.title ?? null,
+              status: state.status ?? "idle",
+              archivedAt: state.archivedAt ?? null,
+              lastUserMessageAt: state.lastUserMessageAt ?? null,
+              cwd: state.cwd ?? null,
+            },
+          };
+        },
+        send: async (text) => {
+          sent.push({ agentId, text });
+        },
+        setMetadata: async (patch) => {
+          metadata.push({ agentId, patch });
+        },
+        archive: async () => {
+          archived.push(agentId);
+          const state = states[agentId];
+          if (state) state.archivedAt = new Date().toISOString();
+        },
+        timeline: { refetch: async () => ({ entries: states[agentId]?.entries ?? [] }) },
+      }),
+    },
+  };
+  return { api, sent, archived, metadata };
+}
+
+const handoffJob = (over: Partial<Job> = {}): Job => ({
+  agentId: "agent-a",
+  provider: "claude",
+  title: "Task",
+  kind: "handoff",
+  handoffAgentId: "agent-b",
+  dueAt: new Date(Date.now() - 3_600_000).toISOString(),
+  baseline: null,
+  attempts: 1,
+  status: "sent",
+  sentAt: new Date(Date.now() - 3_600_000).toISOString(),
+  returnedAt: null,
+  ...over,
+});
+
+const engineAt = (path: string, value = settings()) =>
+  createEngine(async () => value, {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+const reviewEvent = (outcome: TurnEvent["outcome"], metadata: Record<string, unknown> = { [HANDED_OFF_KEY]: "agent-b" }): TurnEvent => ({
+  agent: { id: "agent-a", provider: "claude", title: "Task", workspaceId: "wks", metadata },
+  turnId: "turn-review",
+  outcome,
+});
+
+test("a handoff returns to the source after its reset and briefs it on the replacement's work", async () => {
+  const path = join(dir, "return.json");
+  const sentAt = new Date(Date.now() - 3_600_000).toISOString();
+  await writeJobs([handoffJob({ sentAt })], path);
+  const { api, sent } = fakeApi({
+    "agent-a": {
+      provider: "claude",
+      title: "Task",
+      status: "idle",
+      lastUserMessageAt: new Date(Date.now() - 7_200_000).toISOString(),
+    },
+    "agent-b": {
+      provider: "copilot/auto",
+      title: "Task → copilot",
+      status: "idle",
+      cwd: "/repo",
+      entries: [
+        entry({ type: "user_message", text: "Fix the tests." }),
+        entry({ type: "tool_call", detail: { type: "edit", filePath: "/repo/src/parser.ts" } }),
+        entry({ type: "assistant_message", text: "I fixed the parser." }),
+      ],
+    },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].agentId, "agent-a");
+  assert.match(sent[0].text, /copilot\/auto/);
+  assert.match(sent[0].text, /src\/parser\.ts/);
+  assert.match(sent[0].text, /do not redo/i);
+  assert.doesNotMatch(sent[0].text, /I fixed the parser/, "the last message is opt-in");
+  const [stored] = await readJobs(path);
+  assert.ok(stored.returnedAt);
+  assert.ok((await readHistory(`${path}.history`)).some((row) => row.outcome === "returned"));
+});
+
+test("the return brief includes the replacement's last message when opted in", async () => {
+  const path = join(dir, "return-last.json");
+  await writeJobs([handoffJob()], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": {
+      provider: "copilot/auto",
+      status: "idle",
+      entries: [entry({ type: "assistant_message", text: "I fixed the parser." })],
+    },
+  });
+  const engine = engineAt(path, settings({ handoffIncludeLastMessage: true }));
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /I fixed the parser/);
+});
+
+test("a handoff waits while the original account is still cooling", async () => {
+  const path = join(dir, "cooling.json");
+  await writeJobs([handoffJob()], path);
+  await writeAccounts(
+    { claude: { resetAt: new Date(Date.now() + 3_600_000).toISOString(), updatedAt: new Date().toISOString() } },
+    `${path}.accounts`,
+  );
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path))[0].returnedAt, null);
+});
+
+test("a handoff waits while the replacement is still working", async () => {
+  const path = join(dir, "replacement-running.json");
+  await writeJobs([handoffJob()], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "running" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path))[0].returnedAt, null);
+});
+
+test("a handoff is not returned when the setting is off", async () => {
+  const path = join(dir, "setting-off.json");
+  await writeJobs([handoffJob()], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path, settings({ reclaimAfterReset: false }));
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path))[0].returnedAt, null);
+});
+
+test("a completed review archives the replacement chain and clears the handoff", async () => {
+  const path = join(dir, "reclaim.json");
+  await writeJobs(
+    [
+      handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString() }),
+      handoffJob({ agentId: "agent-b", provider: "copilot/auto", handoffAgentId: "agent-c" }),
+    ],
+    path,
+  );
+  const { api, archived, metadata } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+    "agent-c": { provider: "codex", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.onTurnAfter(api, reviewEvent({ kind: "completed" }));
+
+  assert.deepEqual(archived.sort(), ["agent-b", "agent-c"]);
+  assert.deepEqual(await readJobs(path), []);
+  assert.ok(metadata.some((row) => row.agentId === "agent-a" && row.patch[HANDED_OFF_KEY] === null));
+  assert.ok((await readHistory(`${path}.history`)).some((row) => row.outcome === "reclaimed"));
+});
+
+test("a running replacement defers the archive instead of being interrupted", async () => {
+  const path = join(dir, "reclaim-running.json");
+  await writeJobs(
+    [
+      handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString() }),
+      handoffJob({ agentId: "agent-b", provider: "copilot/auto", handoffAgentId: "agent-c" }),
+    ],
+    path,
+  );
+  const { api, archived } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+    "agent-c": { provider: "codex", status: "running" },
+  });
+  const engine = engineAt(path);
+
+  await engine.onTurnAfter(api, reviewEvent({ kind: "completed" }));
+
+  assert.equal(archived.length, 0);
+  assert.equal((await readJobs(path)).length, 2);
+  assert.ok(!(await readHistory(`${path}.history`)).some((row) => row.outcome === "reclaimed"));
+});
+
+test("a limit on the review turn keeps the replacement and records the new reset", async () => {
+  const path = join(dir, "review-limit.json");
+  await writeJobs([handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString() })], path);
+  const { api, archived, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.onTurnAfter(
+    api,
+    reviewEvent({ kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } }),
+  );
+
+  assert.equal(archived.length, 0);
+  assert.equal(sent.length, 0);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "handoff");
+  assert.ok(stored.returnedAt);
+  assert.ok((await readAccounts(`${path}.accounts`)).claude);
+});
+
+test("return now sends the source back before the reset and refuses a second review", async () => {
+  const path = join(dir, "return-now.json");
+  await writeJobs([handoffJob()], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path, settings({ reclaimAfterReset: false }));
+
+  const first = await engine.returnNow(api, "agent-a");
+  assert.equal(first.ok, true);
+  assert.equal(sent.length, 1);
+  assert.ok((await readJobs(path))[0].returnedAt);
+
+  const second = await engine.returnNow(api, "agent-a");
+  assert.equal(second.ok, false);
+  assert.match(second.error ?? "", /already reviewing/);
+});
+
+test("return now refuses while the original account is still out of quota", async () => {
+  const path = join(dir, "return-cooling.json");
+  await writeJobs([handoffJob()], path);
+  await writeAccounts(
+    { claude: { resetAt: new Date(Date.now() + 3_600_000).toISOString(), updatedAt: new Date().toISOString() } },
+    `${path}.accounts`,
+  );
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  const result = await engine.returnNow(api, "agent-a");
+
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /out of quota/);
+  assert.equal(sent.length, 0);
+});
+
+test("a manual return may proceed after the user wrote to the source; the automatic one waits", async () => {
+  const path = join(dir, "return-after-user.json");
+  const sentAt = new Date(Date.now() - 3_600_000).toISOString();
+  await writeJobs([handoffJob({ sentAt })], path);
+  const { api, sent } = fakeApi({
+    "agent-a": {
+      provider: "claude",
+      status: "idle",
+      lastUserMessageAt: new Date(Date.now() - 1_800_000).toISOString(),
+    },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+  assert.equal(sent.length, 0, "automatic return leaves a source the user already used alone");
+  assert.equal((await readJobs(path))[0].returnedAt, null);
+
+  const result = await engine.returnNow(api, "agent-a");
+  assert.equal(result.ok, true);
+  assert.equal(sent.length, 1);
+  assert.ok((await readJobs(path))[0].returnedAt);
+});
+
+test("an automatic task hand-back after the handoff does not block the automatic return", async () => {
+  const path = join(dir, "return-handback.json");
+  const sentAt = new Date(Date.now() - 3_600_000).toISOString();
+  await writeJobs([handoffJob({ sentAt })], path);
+  const { api, sent } = fakeApi({
+    "agent-a": {
+      provider: "claude",
+      status: "idle",
+      lastUserMessageAt: new Date(Date.now() - 1_800_000).toISOString(),
+      entries: [
+        entry({
+          type: "user_message",
+          text: "<task-notification>\n<task-id>a70c5ac6</task-id>\nA subagent finished.\n</task-notification>",
+        }),
+      ],
+    },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 1);
+  assert.ok((await readJobs(path))[0].returnedAt);
+});
+
+test("a message the user typed after the handoff blocks the automatic return", async () => {
+  const path = join(dir, "return-user-message.json");
+  const sentAt = new Date(Date.now() - 3_600_000).toISOString();
+  await writeJobs([handoffJob({ sentAt })], path);
+  const { api, sent } = fakeApi({
+    "agent-a": {
+      provider: "claude",
+      status: "idle",
+      lastUserMessageAt: new Date(Date.now() - 1_800_000).toISOString(),
+      entries: [entry({ type: "user_message", text: "Work on the other paper instead." })],
+    },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path))[0].returnedAt, null);
+});

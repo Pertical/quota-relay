@@ -4,7 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { groupByProject } from "../shared/group";
-import { cancelRpc, listRpc, resumeNowRpc, type JobView } from "../shared/rpc";
+import { cancelRpc, listRpc, resumeNowRpc, returnNowRpc, waitingJobs, type JobView } from "../shared/rpc";
 import { relaySettings } from "../shared/settings";
 
 /** Shared with the sidebar row, so both read one query instead of polling twice. */
@@ -14,6 +14,8 @@ const QUERY_KEY = RELAY_LIST_KEY;
 const OUTCOME_LABELS = {
   resumed: "Continue sent",
   "handed-off": "Handed off",
+  returned: "Returned to original",
+  reclaimed: "Replacement archived",
   "gave-up": "Gave up",
   cancelled: "Cancelled",
 } as const;
@@ -36,6 +38,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   const list = useRpc(listRpc);
   const cancel = useRpc(cancelRpc);
   const resumeNow = useRpc(resumeNowRpc);
+  const returnNow = useRpc(returnNowRpc);
   const settings = useSettings(relaySettings);
   const queryClient = useQueryClient();
 
@@ -43,6 +46,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: QUERY_KEY });
   const cancelJob = useMutation({ mutationFn: (agentId: string) => cancel({ agentId }), onSuccess: invalidate });
   const sendNow = useMutation({ mutationFn: (agentId: string) => resumeNow({ agentId }), onSuccess: invalidate });
+  const sendReturn = useMutation({ mutationFn: (agentId: string) => returnNow({ agentId }), onSuccess: invalidate });
 
   const enabled = settings.status === "ready" ? settings.values.enabled : true;
   const toggle = () => {
@@ -70,7 +74,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
       name: { color: theme.colors.foreground, fontWeight: "600" as const },
       project: { color: theme.colors.foregroundMuted, fontSize: 13, fontWeight: "600" as const },
       detail: { color: theme.colors.foregroundMuted, fontSize: 13 },
-      actions: { flexDirection: "row" as const, gap: 8, marginTop: 4 },
+      actions: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8, marginTop: 4 },
       button: { paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, backgroundColor: theme.colors.surface2 },
       primary: { backgroundColor: theme.colors.accent },
       buttonText: { color: theme.colors.foreground, fontSize: 13 },
@@ -85,7 +89,8 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   const history = data.data?.history ?? [];
   // A refused resume returns its reason; a transport failure throws.
   const sendError = sendNow.data?.error ?? (sendNow.error ? "Could not reach the daemon" : null);
-  const pending = jobs.filter((job) => job.status === "pending" && (job.kind === "resume" || job.kind === "confirm"));
+  const returnError = sendReturn.data?.error ?? (sendReturn.error ? "Could not reach the daemon" : null);
+  const pending = waitingJobs(jobs);
   // Same-project sessions share one heading, so two "continue" sessions are distinguishable.
   const pendingGroups = groupByProject(pending);
 
@@ -173,16 +178,30 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
         .map((job) => (
           <View key={job.agentId} style={styles.card}>
             <Text style={styles.name}>{job.title ?? job.agentId.slice(0, 8)}</Text>
-            <Text style={styles.detail}>{job.provider} ran out · a new agent continues the task</Text>
+            <Text style={styles.detail}>
+              {job.returnedAt
+                ? "returned to the original session · review in progress"
+                : `${job.provider} ran out · a new agent continues the task`}
+            </Text>
             <View style={styles.actions}>
+              {job.returnedAt || !job.handoffAgentId ? null : (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Return ${sessionName(job)} to its original session`}
+                  style={[styles.button, styles.primary]}
+                  onPress={() => sendReturn.mutate(job.agentId)}
+                >
+                  <Text style={styles.primaryText}>Return</Text>
+                </Pressable>
+              )}
               {navigation?.openAgent && job.handoffAgentId ? (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`Open the agent continuing ${sessionName(job)}`}
-                  style={[styles.button, styles.primary]}
+                  style={styles.button}
                   onPress={() => navigation.openAgent?.({ agentId: job.handoffAgentId as string })}
                 >
-                  <Text style={styles.primaryText}>Open</Text>
+                  <Text style={styles.buttonText}>Open</Text>
                 </Pressable>
               ) : null}
               <Pressable
@@ -215,7 +234,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
         </>
       ) : null}
 
-      {sendError ? <Text style={styles.danger}>{sendError}</Text> : null}
+      {sendError || returnError ? <Text style={styles.danger}>{sendError ?? returnError}</Text> : null}
     </ScrollView>
   );
 }

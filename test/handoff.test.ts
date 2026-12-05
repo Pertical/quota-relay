@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatChain, handoffPrompt, nextTarget, parseChain, targetSelector } from "../shared/handoff";
+import { formatChain, handoffPrompt, nextTarget, parseChain, returnPrompt, targetSelector } from "../shared/handoff";
 
 test("the chain parses provider and provider/model entries in order", () => {
   assert.deepEqual(parseChain(" codex/gpt-6-astra , deepseek-harness-native ,, "), [
@@ -63,4 +63,35 @@ test("the chain serializes back to the settings form", () => {
   const chain = parseChain("claude-work, codex/gpt-6-astra");
   assert.equal(formatChain(chain), "claude-work, codex/gpt-6-astra");
   assert.equal(formatChain([]), "");
+});
+
+test("the return brief tells the source to review the replacement's work, not redo it", () => {
+  const prompt = returnPrompt({
+    replacementProvider: "copilot/auto",
+    replacementTitle: "Fix the tests → copilot",
+    cwd: "/repo/packages/api",
+    files: ["/repo/packages/api/src/parser.ts", "/repo/packages/api/test/parser.test.ts"],
+    lastAssistant: "I updated the parser and the tests pass.",
+  });
+  assert.match(prompt, /copilot\/auto/);
+  assert.match(prompt, /Fix the tests → copilot/);
+  assert.match(prompt, /src\/parser\.ts/);
+  assert.doesNotMatch(prompt, /\/repo\/packages\/api\/src/);
+  assert.match(prompt, /git diff/);
+  assert.match(prompt, /do not redo/i);
+  assert.match(prompt, /will be archived/i);
+  assert.match(prompt, /tests pass/);
+});
+
+test("the return brief omits the replacement's message by default and clips long text", () => {
+  const prompt = returnPrompt({
+    replacementProvider: null,
+    replacementTitle: "A\nmultiline title",
+    files: [],
+    lastAssistant: null,
+  });
+  assert.doesNotMatch(prompt, /last message/);
+  assert.match(prompt, /another account/);
+  assert.doesNotMatch(prompt, /^multiline title/m);
+  assert.ok(prompt.length < 2_000);
 });

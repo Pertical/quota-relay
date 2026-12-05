@@ -2,7 +2,7 @@ import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plug
 import { useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
-import { listRpc } from "./shared/rpc";
+import { listRpc, waitingJobs } from "./shared/rpc";
 import { RelayScreen, RELAY_LIST_KEY } from "./client/screen";
 import { RelaySettingsScreen } from "./client/settings";
 import { RELAY_ICON } from "./client/icon";
@@ -23,9 +23,9 @@ function RelayItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
     queryKey: RELAY_LIST_KEY,
     queryFn: () => list({}),
     refetchInterval: (query) =>
-      query.state.data?.jobs.some((job) => job.status === "pending") ? BUSY_POLL_MS : IDLE_POLL_MS,
+      query.state.data && waitingJobs(query.state.data.jobs).length > 0 ? BUSY_POLL_MS : IDLE_POLL_MS,
   });
-  const count = data.data?.jobs.filter((job) => job.status === "pending").length ?? 0;
+  const count = data.data ? waitingJobs(data.data.jobs).length : 0;
   return (
     <SidebarRow
       icon={RELAY_ICON}
