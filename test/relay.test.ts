@@ -411,3 +411,125 @@ test("without a stated reset, another account's cooldown does not time this resu
   const wait = Date.parse((await readJobs(path))[0].dueAt) - before;
   assert.ok(wait < 20 * 60_000, `waited ${Math.round(wait / 60_000)} minutes, expected the 15-minute fallback`);
 });
+
+test("the handoff record is written before the replacement is created", async () => {
+  const path = join(dir, "intent.json");
+  let entered!: () => void;
+  const atCreate = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        setMetadata: async () => {},
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Keep going" })] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            entered();
+            await gate;
+            return { id: "agent-new" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+  const running = engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-intent",
+    outcome: LIMIT,
+  });
+
+  await atCreate;
+  const [pending] = await readJobs(path);
+  assert.equal(pending.kind, "handoff");
+  assert.equal(pending.status, "pending");
+  assert.equal(pending.handoffAgentId, null);
+
+  release();
+  await running;
+  const [stored] = await readJobs(path);
+  assert.equal(stored.status, "sent");
+  assert.equal(stored.handoffAgentId, "agent-new");
+});
+
+test("a failed replacement creation clears the intent and schedules a resume", async () => {
+  const path = join(dir, "intent-failed.json");
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        setMetadata: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            throw new Error("no provider");
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-failed",
+    outcome: LIMIT,
+  });
+
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+  assert.equal(stored.status, "pending");
+});
+
+test("a later limit during an in-flight handoff starts nothing else", async () => {
+  const path = join(dir, "intent-guard.json");
+  await writeJobs([handoffRow({ status: "pending", handoffAgentId: null, sentAt: null, attempts: 0 })], path);
+  let created = 0;
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            created += 1;
+            return { id: "agent-other" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-later",
+    outcome: LIMIT,
+  });
+
+  assert.equal(created, 0);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "handoff");
+  assert.equal(stored.status, "pending");
+});

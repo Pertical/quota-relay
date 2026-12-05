@@ -45,6 +45,7 @@ interface AgentState {
   archivedAt?: string | null;
   lastUserMessageAt?: string | null;
   cwd?: string | null;
+  metadata?: Record<string, unknown> | null;
   entries?: unknown[];
 }
 
@@ -67,6 +68,7 @@ function fakeApi(states: Record<string, AgentState>) {
               archivedAt: state.archivedAt ?? null,
               lastUserMessageAt: state.lastUserMessageAt ?? null,
               cwd: state.cwd ?? null,
+              metadata: state.metadata ?? null,
             },
           };
         },
@@ -102,6 +104,17 @@ const handoffJob = (over: Partial<Job> = {}): Job => ({
   returnedAt: null,
   ...over,
 });
+
+const resumeJob = (over: Partial<Job> = {}): Job =>
+  handoffJob({
+    kind: "resume",
+    handoffAgentId: null,
+    status: "pending",
+    attempts: 0,
+    sentAt: null,
+    dueAt: new Date(Date.now() - 60_000).toISOString(),
+    ...over,
+  });
 
 const engineAt = (path: string, value = settings()) =>
   createEngine(async () => value, {
@@ -399,4 +412,182 @@ test("a message the user typed after the handoff blocks the automatic return", a
 
   assert.equal(sent.length, 0);
   assert.equal((await readJobs(path))[0].returnedAt, null);
+});
+
+test("a handoff marker alone stops a stale resume row from reviving the source", async () => {
+  const path = join(dir, "marker-only-tick.json");
+  await writeJobs([resumeJob()], path);
+  const { api, sent } = fakeApi({
+    "agent-a": {
+      provider: "claude",
+      status: "idle",
+      metadata: { [HANDED_OFF_KEY]: "agent-b" },
+    },
+  });
+  const engine = engineAt(path, settings({ reclaimAfterReset: false }));
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  assert.deepEqual(await readJobs(path), [], "the stale resume row is removed");
+});
+
+test("resume now refuses a marker-only source and removes the stale row", async () => {
+  const path = join(dir, "marker-only-manual.json");
+  await writeJobs([resumeJob()], path);
+  const { api, sent } = fakeApi({
+    "agent-a": {
+      provider: "claude",
+      status: "idle",
+      metadata: { [HANDED_OFF_KEY]: "agent-b" },
+    },
+  });
+  const engine = engineAt(path);
+
+  const result = await engine.resumeNow(api, "agent-a");
+
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /handed off/i);
+  assert.equal(sent.length, 0);
+  assert.deepEqual(await readJobs(path), []);
+});
+
+test("a tick that cleans up a stale resume row keeps the handoff record", async () => {
+  const path = join(dir, "keep-handoff.json");
+  await writeJobs([handoffJob(), resumeJob({ attempts: 3 })], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path, settings({ reclaimAfterReset: false }));
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  const stored = await readJobs(path);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].kind, "handoff");
+});
+
+test("an existing handoff record is backfilled with the durable marker", async () => {
+  const path = join(dir, "backfill.json");
+  await writeJobs([handoffJob()], path);
+  const { api, metadata } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path, settings({ reclaimAfterReset: false }));
+
+  await engine.tick(api);
+
+  assert.ok(metadata.some((row) => row.agentId === "agent-a" && row.patch[HANDED_OFF_KEY] === "agent-b"));
+});
+
+test("two return clicks send only one review prompt", async () => {
+  const path = join(dir, "return-twice.json");
+  await writeJobs([handoffJob()], path);
+  const { api: base, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  let entered!: () => void;
+  const atSend = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const api: EngineApi = {
+    agents: {
+      ref: (id) => {
+        const ref = base.agents.ref(id);
+        return {
+          ...ref,
+          send: async (text: string) => {
+            sent.push({ agentId: id, text });
+            entered();
+            await gate;
+          },
+        };
+      },
+    },
+  };
+  const engine = engineAt(path);
+
+  const first = engine.returnNow(api, "agent-a");
+  await atSend;
+  const second = await engine.returnNow(api, "agent-a");
+  assert.equal(second.ok, false);
+  assert.match(second.error ?? "", /already reviewing/);
+  release();
+  assert.equal((await first).ok, true);
+  assert.equal(sent.length, 1);
+  assert.ok((await readJobs(path))[0].returnedAt);
+});
+
+test("two completed review events archive the chain once", async () => {
+  const path = join(dir, "reclaim-twice.json");
+  await writeJobs([handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString() })], path);
+  const { api, archived } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+  const event = reviewEvent({ kind: "completed" });
+
+  await Promise.all([engine.onTurnAfter(api, event), engine.onTurnAfter(api, event)]);
+
+  assert.deepEqual(archived, ["agent-b"], "the replacement is archived once");
+  assert.deepEqual(await readJobs(path), []);
+  const reclaimed = (await readHistory(`${path}.history`)).filter((row) => row.outcome === "reclaimed");
+  assert.equal(reclaimed.length, 1);
+});
+
+test("cancelling a resume keeps a handoff record written by another turn", async () => {
+  const path = join(dir, "cancel-resume.json");
+  await writeJobs([handoffJob(), resumeJob()], path);
+  const engine = engineAt(path);
+
+  assert.equal(await engine.cancel("agent-a", "resume"), true);
+
+  const stored = await readJobs(path);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].kind, "handoff");
+});
+
+test("dismissing a handoff removes its record", async () => {
+  const path = join(dir, "dismiss-handoff.json");
+  await writeJobs([handoffJob(), resumeJob()], path);
+  const engine = engineAt(path);
+
+  assert.equal(await engine.cancel("agent-a", "handoff"), true);
+
+  assert.deepEqual(await readJobs(path), []);
+});
+
+test("an ambiguous handoff record is backfilled with a blocking marker", async () => {
+  const path = join(dir, "backfill-ambiguous.json");
+  await writeJobs([handoffJob({ handoffAgentId: null })], path);
+  const { api, metadata } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+  });
+  const engine = engineAt(path, settings({ reclaimAfterReset: false }));
+
+  await engine.tick(api);
+
+  assert.ok(metadata.some((row) => row.agentId === "agent-a" && row.patch[HANDED_OFF_KEY] === true));
+});
+
+test("an in-flight handoff is not backfilled as an ambiguous marker", async () => {
+  const path = join(dir, "backfill-pending.json");
+  await writeJobs([handoffJob({ status: "pending", handoffAgentId: null, sentAt: null, attempts: 0 })], path);
+  const { api, metadata } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+  });
+  const engine = engineAt(path, settings({ reclaimAfterReset: false }));
+
+  await engine.tick(api);
+
+  assert.equal(metadata.length, 0);
 });

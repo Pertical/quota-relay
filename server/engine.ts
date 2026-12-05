@@ -55,6 +55,7 @@ export interface AgentSnapshot {
   title?: string | null;
   provider?: string | null;
   cwd?: string | null;
+  metadata?: Record<string, unknown> | null;
 }
 
 /** The part of the SDK the waiting list needs to read the names and projects Paseo shows. */
@@ -216,6 +217,11 @@ export function createEngine(
    * makes the first event the only one that starts an agent.
    */
   const moving = new Set<string>();
+  /** Sources whose review prompt or archive is in flight, so overlapping events do it once. */
+  const returningAgents = new Set<string>();
+  const reclaiming = new Set<string>();
+  /** Handoff records already backfilled with the durable source marker in this process. */
+  const marked = new Set<string>();
 
   /** Usage sources are read through Paseo, cached briefly, and never allowed to block a handoff. */
   async function usageSnapshot(api: EngineApi): Promise<Map<string, UsageInfo> | null> {
@@ -414,13 +420,10 @@ export function createEngine(
     const id = created && typeof created === "object" && typeof created.id === "string" ? created.id : null;
     if (!id) {
       // The agent may exist without an id we can record; scheduling a resume as well would put
-      // two agents on one task, so stop here and let the user look. Still mark the source: even an
-      // unrecorded replacement must not be revived beside the one that was just started.
-      await markHandedOff(api, event.agent.id, true);
+      // two agents on one task, so stop here and let the user look.
       console.error(`[quota-relay] handoff to ${targetSelector(target)} returned no agent id`);
       return { kind: "ambiguous", target };
     }
-    await markHandedOff(api, event.agent.id, id);
     console.error(`[quota-relay] handed ${event.agent.id} off to ${targetSelector(target)} as ${id}`);
     return { kind: "ok", id, target };
   }
@@ -511,14 +514,31 @@ export function createEngine(
   async function sendReturn(
     api: EngineApi,
     job: Job,
-    current: Job[],
     settings: Settings,
     now: Date,
     manual = false,
   ): Promise<{ ok: boolean; error: string | null }> {
     if (job.returnedAt) return { ok: false, error: "The original session is already reviewing" };
     if (!job.handoffAgentId) return { ok: false, error: "No replacement is recorded" };
+    // A tick and a Return click may race; only one prompt may start the review.
+    if (returningAgents.has(job.agentId)) {
+      return { ok: false, error: "The original session is already reviewing" };
+    }
+    returningAgents.add(job.agentId);
+    try {
+      return await performReturn(api, job, settings, now, manual);
+    } finally {
+      returningAgents.delete(job.agentId);
+    }
+  }
 
+  async function performReturn(
+    api: EngineApi,
+    job: Job,
+    settings: Settings,
+    now: Date,
+    manual: boolean,
+  ): Promise<{ ok: boolean; error: string | null }> {
     // A missing cooldown record means the reset has already passed (or was never stated).
     const free = await accounts();
     if (coolingUntil(free, job.provider, now)) {
@@ -551,7 +571,14 @@ export function createEngine(
       }
     }
 
-    const chain = replacementChain(job, current);
+    // Read the chain fresh: a replacement may have handed off further while the source was being
+    // refreshed, and the caller's snapshot may be older than the record.
+    const liveJobs = await jobs();
+    const liveJob = liveJobs.find((entry) => entry.agentId === job.agentId && entry.kind === "handoff");
+    if (!liveJob || liveJob.returnedAt !== null || liveJob.handoffAgentId !== job.handoffAgentId) {
+      return { ok: false, error: "The handoff record changed" };
+    }
+    const chain = replacementChain(liveJob, liveJobs);
     if (chain.length === 0) return { ok: false, error: "No replacement is recorded" };
 
     let latest: { id: string; agent: AgentSnapshot } | null = null;
@@ -581,6 +608,12 @@ export function createEngine(
       // vendor, and its last message can contain anything it read.
       lastAssistant: settings.handoffIncludeLastMessage ? context.lastAssistant : null,
     });
+
+    // The user may have dismissed the record while the brief was being prepared.
+    const live = (await jobs()).find((entry) => entry.agentId === job.agentId && entry.kind === "handoff");
+    if (!live || live.returnedAt !== null || live.handoffAgentId !== job.handoffAgentId) {
+      return { ok: false, error: "The handoff record changed" };
+    }
 
     try {
       await api.agents.ref(job.agentId).send(prompt);
@@ -614,6 +647,17 @@ export function createEngine(
    * work being reviewed. Archive is a soft delete, so the replacement's history stays available.
    */
   async function reclaim(api: EngineApi, job: Job): Promise<boolean> {
+    // Overlapping turn events may both see the completed review; archive once.
+    if (reclaiming.has(job.agentId)) return false;
+    reclaiming.add(job.agentId);
+    try {
+      return await performReclaim(api, job);
+    } finally {
+      reclaiming.delete(job.agentId);
+    }
+  }
+
+  async function performReclaim(api: EngineApi, job: Job): Promise<boolean> {
     const current = await jobs();
     const chain = replacementChain(job, current);
     if (chain.length === 0) return false;
@@ -786,27 +830,47 @@ export function createEngine(
       if (moving.has(event.agent.id)) return;
       moving.add(event.agent.id);
       try {
+        // Record the intent before the replacement exists. A plugin reload or crash after the
+        // agent is created must not leave the source free to start a second one.
+        const claimed = await serialize(async () => {
+          const current = await jobs();
+          if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff")) {
+            return false;
+          }
+          state.jobs = [
+            ...current.filter((entry) => entry.agentId !== event.agent.id),
+            {
+              agentId: event.agent.id,
+              provider,
+              title: event.agent.title,
+              kind: "handoff",
+              handoffAgentId: null,
+              dueAt: now.toISOString(),
+              baseline: null,
+              attempts: 0,
+              status: "pending",
+              sentAt: null,
+              returnedAt: null,
+            },
+          ];
+          await saveJobs();
+          return true;
+        });
+        if (!claimed) return;
+
         const moved = await handoff(api, event, settings, turn, hop);
         if (moved.kind !== "failed") {
           await serialize(async () => {
             const current = await jobs();
-            if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff")) return;
-            state.jobs = [
-              ...current.filter((entry) => entry.agentId !== event.agent.id),
-              {
-                agentId: event.agent.id,
-                provider,
-                title: event.agent.title,
-                kind: "handoff",
-                handoffAgentId: moved.kind === "ok" ? moved.id : null,
-                dueAt: now.toISOString(),
-                baseline: null,
-                attempts: 1,
-                status: "sent",
-                sentAt: now.toISOString(),
-                returnedAt: null,
-              },
-            ];
+            const row = current.find((entry) => entry.agentId === event.agent.id && entry.kind === "handoff");
+            // The user may have dismissed the in-flight record. Do not resurrect it.
+            if (!row) return;
+            row.handoffAgentId = moved.kind === "ok" ? moved.id : null;
+            row.dueAt = now.toISOString();
+            row.attempts = 1;
+            row.status = "sent";
+            row.sentAt = now.toISOString();
+            state.jobs = current;
             await saveJobs();
             await record({
               at: now.toISOString(),
@@ -817,8 +881,26 @@ export function createEngine(
               detail: moved.kind === "ok" ? targetSelector(moved.target) : `${targetSelector(moved.target)} (no id)`,
             });
           });
+          // The row is the durable block; mark after it so a crash in between is repaired by the
+          // next tick's backfill instead of leaving an id in metadata with no Open-able record.
+          await markHandedOff(api, event.agent.id, moved.kind === "ok" ? moved.id : true);
           return;
         }
+
+        // The replacement was not created. Remove the intent row so the resume fallback can run.
+        await serialize(async () => {
+          const current = await jobs();
+          state.jobs = current.filter(
+            (entry) =>
+              !(
+                entry.agentId === event.agent.id &&
+                entry.kind === "handoff" &&
+                entry.status === "pending" &&
+                entry.handoffAgentId === null
+              ),
+          );
+          await saveJobs();
+        });
       } finally {
         moving.delete(event.agent.id);
       }
@@ -882,12 +964,22 @@ export function createEngine(
       // The common case is nothing waiting: answer it from memory, without a settings read.
       const schedule = await jobs();
       const hasResume = schedule.some((job) => job.kind === "resume" && job.status === "pending");
-      const hasReturn = schedule.some(
-        (job) => job.kind === "handoff" && job.returnedAt === null && job.handoffAgentId !== null,
-      );
-      if (!hasResume && !hasReturn) return;
+      // A handoff row always deserves a pass: it may need its durable marker backfilled, even when
+      // automatic returns are off and it has no replacement id.
+      const hasHandoff = schedule.some((job) => job.kind === "handoff");
+      if (!hasResume && !hasHandoff) return;
       const settings = await readSettings();
       if (!settings?.enabled) return;
+      // Sent handoffs recorded before the marker existed get it once, so dismissing or pruning the
+      // row cannot let the source be revived later. A pending row is an in-flight handoff; it is
+      // already the durable block, and its marker is written with the replacement id when done.
+      for (const job of schedule.filter(
+        (entry) => entry.kind === "handoff" && entry.status === "sent" && !marked.has(entry.agentId),
+      )) {
+        marked.add(job.agentId);
+        // An ambiguous handoff has no replacement id; `true` still blocks a second one.
+        await markHandedOff(api, job.agentId, job.handoffAgentId ?? true);
+      }
       const now = new Date();
       await serialize(async () => {
         state.accounts = pruneAccounts(await accounts(), now);
@@ -909,7 +1001,7 @@ export function createEngine(
           continue;
         }
         if (job.attempts >= MAX_ATTEMPTS) {
-          await cancel(job.agentId);
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff");
           continue;
         }
         // A shared reset must not turn into a burst: each account sends at most N per tick.
@@ -924,14 +1016,21 @@ export function createEngine(
         }
         const snapshot = refreshed?.agent ?? null;
         if (!snapshot || snapshot.archivedAt) {
-          await cancel(job.agentId);
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff");
           continue;
         }
         // Someone is already working in this agent; do not interrupt or queue behind it.
         if (snapshot.status === "running") continue;
+        // A handoff marker outlives the jobs row. A stale resume row must not revive the source
+        // after its record was dismissed or pruned.
+        const marked = snapshot.metadata?.[HANDED_OFF_KEY];
+        if (marked !== undefined && marked !== null) {
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff");
+          continue;
+        }
         // The user wrote to the agent after this stop, so the stop is theirs to handle.
         if (job.baseline && snapshot.lastUserMessageAt && Date.parse(snapshot.lastUserMessageAt) > Date.parse(job.baseline)) {
-          await cancel(job.agentId);
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff");
           continue;
         }
         // Paseo may name a session after the stop that scheduled this row. Keep that name.
@@ -939,6 +1038,7 @@ export function createEngine(
 
         // A cancel, a re-plan, or a handoff may have landed while this loop awaited; never send
         // for a stale row, and never revive a source whose task already moved.
+        if (moving.has(job.agentId)) continue;
         const list = await jobs();
         if (list.some((entry) => entry.agentId === job.agentId && entry.kind === "handoff")) continue;
         const live = list.find(
@@ -1002,7 +1102,7 @@ export function createEngine(
           (entry) => entry.kind === "handoff" && entry.returnedAt === null && entry.handoffAgentId !== null,
         )) {
           if ((perAccount.get(job.provider) ?? 0) >= PER_ACCOUNT_PER_TICK) continue;
-          const result = await sendReturn(api, job, current, settings, now);
+          const result = await sendReturn(api, job, settings, now);
           if (result.ok) perAccount.set(job.provider, (perAccount.get(job.provider) ?? 0) + 1);
         }
       }
@@ -1055,10 +1155,18 @@ export function createEngine(
     };
   }
 
-  async function cancel(agentId: string): Promise<boolean> {
+  /**
+   * Removes a scheduled row, or a handoff record when `kind` is `handoff`. Cancelling a resume or
+   * confirm must not delete a handoff written concurrently by another turn; only Dismiss does.
+   */
+  async function cancel(agentId: string, kind?: Job["kind"]): Promise<boolean> {
     return serialize(async () => {
       const current = await jobs();
-      const next = current.filter((job) => job.agentId !== agentId);
+      const next = current.filter((job) => {
+        if (job.agentId !== agentId) return true;
+        if (kind === "handoff") return false;
+        return job.kind === "handoff";
+      });
       const changed = next.length !== current.length;
       state.jobs = next;
       if (changed) await saveJobs();
@@ -1090,18 +1198,25 @@ export function createEngine(
     }
     const snapshot = refreshed?.agent ?? null;
     if (!snapshot || snapshot.archivedAt) {
-      await cancel(agentId);
+      await dropRows(agentId, (entry) => entry.kind !== "handoff");
       return { ok: false, error: "The agent is gone" };
     }
     if (snapshot.status === "running") return { ok: false, error: "The agent is running" };
+    const marked = snapshot.metadata?.[HANDED_OFF_KEY];
+    if (marked !== undefined && marked !== null) {
+      await dropRows(agentId, (entry) => entry.kind !== "handoff");
+      return { ok: false, error: "This session was handed off to another agent" };
+    }
     if (job.baseline && snapshot.lastUserMessageAt && Date.parse(snapshot.lastUserMessageAt) > Date.parse(job.baseline)) {
-      await cancel(agentId);
+      await dropRows(agentId, (entry) => entry.kind !== "handoff");
       return { ok: false, error: "You replied to this agent since the stop" };
     }
 
     const liveTitle = sessionDisplayName(refreshed?.project?.workspaceName, snapshot.title);
 
-    // A handoff may have been recorded while this agent was being refreshed.
+    // A handoff may have been recorded, or still be creating its replacement, while this agent
+    // was being refreshed. Never send the continue prompt into that window.
+    if (moving.has(agentId)) return { ok: false, error: "This session was handed off to another agent" };
     if ((await jobs()).some((entry) => entry.agentId === agentId && entry.kind === "handoff")) {
       await dropRows(agentId, (entry) => entry.kind !== "handoff");
       return { ok: false, error: "This session was handed off to another agent" };
@@ -1143,7 +1258,7 @@ export function createEngine(
     const job = current.find((entry) => entry.agentId === agentId && entry.kind === "handoff");
     if (!job) return { ok: false, error: "This session has no handoff record" };
     if (job.returnedAt) return { ok: false, error: "The original session is already reviewing" };
-    return sendReturn(api, job, current, settings, new Date(), true);
+    return sendReturn(api, job, settings, new Date(), true);
   }
 
   return { onTurnAfter, tick, list, cancel, resumeNow, returnNow };

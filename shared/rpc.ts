@@ -62,7 +62,11 @@ export const listRpc = defineRpc({
 
 export const cancelRpc = defineRpc({
   name: "relay.cancel",
-  input: z.object({ agentId: z.string() }),
+  input: z.object({
+    agentId: z.string(),
+    /** `handoff` dismisses the handoff record; resume/confirm remove only that scheduled row. */
+    kind: z.enum(["resume", "handoff", "confirm"]).optional(),
+  }),
   output: z.object({ ok: z.boolean() }),
 });
 

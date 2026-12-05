@@ -77,9 +77,9 @@ export default function contribute(server: PluginServerContext) {
       })),
     };
   });
-  server.handle(cancelRpc, async ({ agentId }, context) => {
+  server.handle(cancelRpc, async ({ agentId, kind }, context) => {
     remember(context.paseo);
-    return { ok: await engine.cancel(agentId) };
+    return { ok: await engine.cancel(agentId, kind) };
   });
   server.handle(resumeNowRpc, async ({ agentId }, context) => {
     const paseo = remember(context.paseo);

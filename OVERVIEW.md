@@ -68,11 +68,11 @@ providers with quota left, or relays that do not report usage, are offered.
 ## Other hosts
 
 The plugin runs inside each Paseo daemon. Install it on every daemon whose agents you want covered,
-including a headless Linux daemon. Each host keeps its own schedule, account cooldowns and
-settings. When it is installed on several hosts, the Paseo app shows one Quota Relay screen with a
-host picker; a paired device can switch hosts but does not see a merged list. A single fleet
-controller is not implemented: plugin turn hooks do not cross hosts, so it would poll the other
-hosts instead.
+including a headless Linux daemon. The daemon runs the hooks and the timer; the app is only the
+screen. Each host keeps its own schedule, account cooldowns and settings. When it is installed on
+several hosts, the Paseo app shows one Quota Relay screen with a host picker; a paired device can
+switch hosts but does not see a merged list. A single fleet controller is not implemented: plugin
+turn hooks do not cross hosts, so it would poll the other hosts instead.
 
 ## Limits
 

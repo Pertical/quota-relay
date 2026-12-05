@@ -44,7 +44,11 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
 
   const data = useQuery({ queryKey: QUERY_KEY, queryFn: () => list({}), refetchInterval: 15_000 });
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: QUERY_KEY });
-  const cancelJob = useMutation({ mutationFn: (agentId: string) => cancel({ agentId }), onSuccess: invalidate });
+  const cancelJob = useMutation({
+    mutationFn: (job: Pick<JobView, "agentId" | "kind">) =>
+      cancel({ agentId: job.agentId, kind: job.kind }),
+    onSuccess: invalidate,
+  });
   const sendNow = useMutation({ mutationFn: (agentId: string) => resumeNow({ agentId }), onSuccess: invalidate });
   const sendReturn = useMutation({ mutationFn: (agentId: string) => returnNow({ agentId }), onSuccess: invalidate });
 
@@ -161,7 +165,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
                     accessibilityRole="button"
                     accessibilityLabel={`Cancel the resume for ${sessionName(job)}`}
                     style={styles.button}
-                    onPress={() => cancelJob.mutate(job.agentId)}
+                    onPress={() => cancelJob.mutate(job)}
                   >
                     <Text style={styles.danger}>Cancel</Text>
                   </Pressable>
@@ -181,7 +185,9 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
             <Text style={styles.detail}>
               {job.returnedAt
                 ? "returned to the original session · review in progress"
-                : `${job.provider} ran out · a new agent continues the task`}
+                : job.status === "pending"
+                  ? `${job.provider} ran out · starting a new agent`
+                  : `${job.provider} ran out · a new agent continues the task`}
             </Text>
             <View style={styles.actions}>
               {job.returnedAt || !job.handoffAgentId ? null : (
@@ -208,7 +214,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
                 accessibilityRole="button"
                 accessibilityLabel={`Dismiss the handoff record for ${sessionName(job)}`}
                 style={styles.button}
-                onPress={() => cancelJob.mutate(job.agentId)}
+                onPress={() => cancelJob.mutate({ agentId: job.agentId, kind: "handoff" })}
               >
                 <Text style={styles.danger}>Dismiss</Text>
               </Pressable>

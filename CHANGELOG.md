@@ -9,7 +9,11 @@
   are now never replaced by a resume row, a durable `quota-relay.handedOffTo` marker on the source
   survives a dismissed record, overlapping turn events can only start one replacement, and
   **Resume now** refuses a source that already moved. Stale resume rows from older versions are
-  dropped on the next tick, and the screen never shows one beside its handoff record.
+  dropped on the next tick, and the screen never shows one beside its handoff record. Existing
+  handoff records get the durable marker backfilled, and a marker-only source cannot be resumed
+  from a stale row. Cancelling a scheduled resume keeps a handoff record written by another turn;
+  only **Dismiss** removes it. The handoff intent is recorded before the replacement starts, so a
+  plugin reload or crash cannot leave the source free to start a second one.
 - **Return to the original session after its reset.** A new setting sends the original session back
   when its account has quota again. It gets a review brief naming the replacement's provider, title
   and edited files, and the working directory, so it can keep the replacement's progress and not
@@ -20,6 +24,8 @@
   the reset. It works even when the automatic return setting is off.
 - The **Include the stopped agent's last message** switch now also controls whether a return brief
   carries the replacement's last message.
+- A tick and a **Return** click can send only one review prompt, and overlapping review
+  completions archive the chain once.
 - History records **Returned to original** and **Replacement archived**.
 
 ## 0.2.0

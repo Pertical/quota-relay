@@ -87,10 +87,12 @@ covered. A headless Linux daemon works the same way:
 paseo --host ssh://user@build-box plugin install github:Pertical/quota-relay
 ```
 
-The daemon runs the automation even when no app is connected. When the plugin is installed on
-several hosts, Paseo shows one Quota Relay screen with a host picker; each host keeps its own
-settings, schedule and account cooldowns, and the screen shows the selected host rather than a
-merged list. Any paired device can open that screen and switch hosts.
+The daemon runs the hooks and the timer; the app is only the screen. After a daemon restart, a
+pending resume waits for the next agent turn or app connection that gives the plugin its SDK
+handle (see Limits). When the plugin is installed on several hosts, Paseo shows one Quota Relay
+screen with a host picker; each host keeps its own settings, schedule and account cooldowns, and
+the screen shows the selected host rather than a merged list. Any paired device can open that
+screen and switch hosts.
 
 A single merged fleet view is not implemented. It would need a controller mode that polls the
 other hosts through Paseo's hosts API: plugin turn hooks do not cross hosts, so remote detection
