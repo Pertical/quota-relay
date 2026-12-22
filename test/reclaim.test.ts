@@ -826,3 +826,89 @@ test("an original used since the handoff stops automatic returns once, not every
   assert.ok(stored.returnStoppedAt);
   assert.equal(stored.kind, "handoff", "the card stays for a manual Return or Dismiss");
 });
+
+test("an unreadable reply check backs off instead of polling every tick, and still allows manual Return", async () => {
+  const path = join(dir, "return-source-unreadable.json");
+  const sentAt = new Date(Date.now() - 3_600_000).toISOString();
+  await writeJobs([handoffJob({ sentAt })], path);
+  let timelineCalls = 0;
+  const base = fakeApi({
+    "agent-a": { provider: "claude", status: "idle", lastUserMessageAt: new Date(Date.now() - 60_000).toISOString() },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const api: EngineApi = {
+    agents: {
+      ...base.api.agents,
+      ref: (id) => ({
+        ...base.api.agents.ref(id),
+        timeline: {
+          refetch: async () => {
+            if (id === "agent-a") {
+              timelineCalls += 1;
+              throw new Error("offline");
+            }
+            return { entries: [] };
+          },
+        },
+      }),
+    },
+  };
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+  const [deferred] = await readJobs(path);
+  assert.equal(base.sent.length, 0);
+  assert.equal(timelineCalls, 1);
+  assert.ok(deferred.returnRetryAt, "the next automatic attempt is delayed");
+
+  // The immediate next tick does not retry or re-read the broken timeline.
+  await engine.tick(api);
+  assert.equal(timelineCalls, 1);
+  assert.equal(base.sent.length, 0);
+
+  const result = await engine.returnNow(api, "agent-a");
+  assert.equal(result.ok, true, "manual Return skips the reply check");
+  assert.equal(base.sent.length, 1);
+});
+
+test("automatic returns stop after repeated unreadable reply checks", async () => {
+  const path = join(dir, "return-source-unreadable-cap.json");
+  const sentAt = new Date(Date.now() - 3_600_000).toISOString();
+  await writeJobs(
+    [
+      handoffJob({
+        sentAt,
+        returnAttempts: 2,
+        returnRetryAt: new Date(Date.now() - 60_000).toISOString(),
+      }),
+    ],
+    path,
+  );
+  const base = fakeApi({
+    "agent-a": { provider: "claude", status: "idle", lastUserMessageAt: new Date(Date.now() - 60_000).toISOString() },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const api: EngineApi = {
+    agents: {
+      ...base.api.agents,
+      ref: (id) => ({
+        ...base.api.agents.ref(id),
+        timeline: {
+          refetch: async () => {
+            if (id === "agent-a") throw new Error("offline");
+            return { entries: [] };
+          },
+        },
+      }),
+    },
+  };
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  const [stopped] = await readJobs(path);
+  assert.equal(stopped.returnedAt, null);
+  assert.equal(stopped.returnRetryAt, null);
+  assert.ok(stopped.returnStoppedAt);
+  assert.equal(base.sent.length, 0);
+});

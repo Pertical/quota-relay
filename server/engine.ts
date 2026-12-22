@@ -126,6 +126,7 @@ const MAX_RETURN_ATTEMPTS = 3;
 const REVIEW_STALL_MS = 6 * 3_600_000;
 const RETURN_SOURCE_GONE = "The original agent is gone";
 const RETURN_SOURCE_USED = "The original session was used since the handoff";
+const RETURN_SOURCE_UNKNOWN = "Could not verify whether the original session was used";
 /** How long a due resume may wait on an unreadable timeline before it is dropped. */
 const UNREADABLE_GIVE_UP_MS = 60 * 60_000;
 
@@ -755,7 +756,7 @@ export function createEngine(
         return { ok: false, error: RETURN_SOURCE_USED };
       }
       if (reply === "unknown") {
-        return { ok: false, error: "Could not verify whether the original session was used" };
+        return { ok: false, error: RETURN_SOURCE_UNKNOWN };
       }
     }
 
@@ -981,6 +982,28 @@ export function createEngine(
       target.returnStoppedAt = now.toISOString();
       await saveJobs();
       console.error(`[quota-relay] stopped automatic returns for ${agentId}: ${reason}`);
+    });
+  }
+
+  /**
+   * Backs off an automatic return whose reply check could not be read, and stops after the same
+   * attempt cap so a broken timeline does not poll every tick forever. A manual Return still works.
+   */
+  async function deferAutomaticReturn(job: Job, now: Date): Promise<void> {
+    await serialize(async () => {
+      const target = (await jobs()).find((entry) => entry.agentId === job.agentId && entry.kind === "handoff");
+      if (!target || target.returnStoppedAt) return;
+      target.returnAttempts = (target.returnAttempts ?? 0) + 1;
+      if (target.returnAttempts >= MAX_RETURN_ATTEMPTS) {
+        target.returnedAt = null;
+        target.returnRetryAt = null;
+        target.returnStoppedAt = now.toISOString();
+        await saveJobs();
+        console.error(`[quota-relay] stopped automatic returns for ${job.agentId}: could not verify the original session`);
+        return;
+      }
+      target.returnRetryAt = new Date(now.getTime() + FALLBACK_DELAY_MS).toISOString();
+      await saveJobs();
     });
   }
 
@@ -1505,6 +1528,8 @@ export function createEngine(
             console.error(`[quota-relay] dropped the handoff record for ${job.agentId}: the original agent is gone`);
           } else if (result.error === RETURN_SOURCE_USED) {
             await stopAutomaticReturns(job.agentId, "the original session was used since the handoff", now);
+          } else if (result.error === RETURN_SOURCE_UNKNOWN) {
+            await deferAutomaticReturn(job, now);
           }
         }
       }
