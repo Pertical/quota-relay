@@ -2,6 +2,19 @@
 
 ## 0.3.0
 
+- **A background-task turn no longer cancels a scheduled resume.** Paseo copies a failed turn's
+  error into the timeline as `[System Error] …` without a turn id. When a background subagent
+  finished right after a limit stop, its short follow-up turn read that copy as limit text in the
+  agent's reply and replaced the scheduled resume with a confirmation, so nothing was sent at the
+  reset. That copy is no longer read as the agent's text, and such text never replaces a pending
+  resume.
+- **Confirm waits for the stated reset.** Confirming a limit seen in an agent's message used to
+  send the continue at once, even hours before the reset, which stopped again and used up a try.
+  When the message names a reset still ahead, **Confirm** now schedules the continue for it.
+- **Dropped continues are traceable.** When a scheduled continue is dropped because the agent was
+  archived, the user wrote to it, the task moved, or it ran out of tries, the reason is logged and
+  shown in history as **Cancelled** or **Gave up**.
+- History entries leave the list once they are a day old, without waiting for a restart.
 - **A handed-off task stays handed off.** After a handoff, a later turn on the stopped agent could
   fall through the "already moved" check and replace its handoff record with a pending resume. The
   original then appeared as a resumable session; clicking **Resume now** sent it the continue

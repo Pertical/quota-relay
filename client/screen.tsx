@@ -149,13 +149,15 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
                 <Text style={styles.name}>{job.title ?? job.agentId.slice(0, 8)}</Text>
                 <Text style={styles.detail}>
                   {job.kind === "confirm"
-                    ? `${job.provider} · limit seen in the agent's message — confirm to send`
+                    ? Date.parse(job.dueAt) > Date.now()
+                      ? `${job.provider} · limit seen in the agent's message — confirm to resume at ${when(job.dueAt)}`
+                      : `${job.provider} · limit seen in the agent's message — confirm to send`
                     : `${job.provider} · resumes at ${when(job.dueAt)}${job.attempts > 0 ? ` · ${job.attempts} sent` : ""}`}
                 </Text>
                 <View style={styles.actions}>
                   <Pressable
                     accessibilityRole="button"
-                    accessibilityLabel={`${job.kind === "confirm" ? "Confirm" : "Resume"} ${sessionName(job)} now`}
+                    accessibilityLabel={job.kind === "confirm" ? `Confirm the limit for ${sessionName(job)}` : `Resume ${sessionName(job)} now`}
                     style={[styles.button, styles.primary]}
                     onPress={() => sendNow.mutate(job.agentId)}
                   >

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEngine, type EngineApi, type Settings } from "../server/engine";
-import { appendHistory } from "../server/history";
+import { appendHistory, readHistory } from "../server/history";
 import { readJobs, writeJobs, type Job } from "../server/jobs";
 
 /** A timeline entry in the shape Paseo sends: the item nested under `item`, the turn beside it. */
@@ -765,4 +765,65 @@ test("limit prose never replaces a resume a reported stop scheduled", async () =
 
   const [stored] = await readJobs(path);
   assert.equal(stored.kind, "resume");
+});
+
+test("confirming a limit whose reset is ahead schedules the continue for that reset", async () => {
+  const path = join(dir, "confirm-later.json");
+  const sent: string[] = [];
+  const api = fakeApi({
+    entries: [entry({ type: "assistant_message", text: "You've hit your usage limit. Try again in 2 hours." })],
+    sent,
+  });
+  const engine = createEngine(async () => settings(), { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-c", provider: "claude", title: "Read docs", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-c",
+    outcome: { kind: "completed" },
+  });
+  const [queued] = await readJobs(path);
+  assert.equal(queued.kind, "confirm");
+  assert.ok(Date.parse(queued.dueAt) > Date.now() + 60 * 60_000, "the confirmation carries the stated reset");
+
+  const result = await engine.resumeNow(api, "agent-c");
+
+  assert.deepEqual(result, { ok: true, error: null });
+  assert.equal(sent.length, 0, "nothing is sent before the reset");
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+  assert.equal(stored.status, "pending");
+  assert.ok(Date.parse(stored.dueAt) >= Date.parse(queued.dueAt));
+});
+
+test("confirming a limit with no reset ahead sends at once", async () => {
+  const path = join(dir, "confirm-now.json");
+  await writeJobs([job({ agentId: "agent-n", kind: "confirm", baseline: null, dueAt: new Date(Date.now() - 1_000).toISOString() })], path);
+  const sent: string[] = [];
+  const engine = createEngine(async () => settings(), { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+
+  const result = await engine.resumeNow(fakeApi({ sent }), "agent-n");
+
+  assert.equal(result.ok, true);
+  assert.equal(sent.length, 1);
+});
+
+test("a continue the timer drops is kept in history with the reason", async () => {
+  const path = join(dir, "drop-reason.json");
+  await writeJobs([job({ agentId: "agent-d" })], path);
+  const sent: string[] = [];
+  const { engine, target } = await engineAt(
+    path,
+    settings(),
+    { status: "idle", lastUserMessageAt: "2026-11-25T02:00:00.000Z" },
+    sent,
+  );
+
+  await engine.tick(target);
+
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path)).length, 0);
+  const [entry] = await readHistory(`${path}.history`);
+  assert.equal(entry.outcome, "cancelled");
+  assert.equal(entry.agentId, "agent-d");
+  assert.match(entry.detail ?? "", /user wrote/);
 });

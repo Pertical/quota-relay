@@ -290,13 +290,32 @@ export function createEngine(
   };
 
   /** Removes matching rows for one agent while keeping the rest, such as its handoff record. */
-  const dropRows = async (agentId: string, match: (job: Job) => boolean): Promise<void> => {
+  /**
+   * Removes matching rows. With a reason, a scheduled continue that will now never be sent is
+   * logged and kept in history, so a resume that did not happen can be traced afterwards.
+   */
+  const dropRows = async (
+    agentId: string,
+    match: (job: Job) => boolean,
+    why?: { reason: string; outcome?: "cancelled" | "gave-up" },
+  ): Promise<void> => {
     await serialize(async () => {
       const current = await jobs();
-      const next = current.filter((entry) => !(entry.agentId === agentId && match(entry)));
-      if (next.length === current.length) return;
-      state.jobs = next;
+      const dropped = current.filter((entry) => entry.agentId === agentId && match(entry));
+      if (dropped.length === 0) return;
+      state.jobs = current.filter((entry) => !(entry.agentId === agentId && match(entry)));
       await saveJobs();
+      const unsent = dropped.find((entry) => entry.kind !== "handoff" && entry.status === "pending");
+      if (!why || !unsent) return;
+      console.error(`[quota-relay] dropped the continue for ${agentId}: ${why.reason}`);
+      await record({
+        at: new Date().toISOString(),
+        agentId,
+        title: unsent.title,
+        provider: unsent.provider,
+        outcome: why.outcome ?? "cancelled",
+        detail: why.reason,
+      });
     });
   };
 
@@ -825,7 +844,9 @@ export function createEngine(
             title: event.agent.title,
             kind: "confirm",
             handoffAgentId: null,
-            dueAt: now.toISOString(),
+            // The reset the notice names, so a confirmation waits for it instead of sending into a
+            // limit that has not lifted. Without one, a confirmation sends at once.
+            dueAt: (reset && reset.getTime() > now.getTime() ? reset : now).toISOString(),
             baseline: null,
             attempts: 0,
             status: "pending",
@@ -1016,11 +1037,11 @@ export function createEngine(
         (entry) => entry.kind === "resume" && entry.status === "pending" && Date.parse(entry.dueAt) <= now.getTime(),
       )) {
         if (handedOffAgents.has(job.agentId)) {
-          await dropRows(job.agentId, (entry) => entry.kind !== "handoff");
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
           continue;
         }
         if (job.attempts >= MAX_ATTEMPTS) {
-          await dropRows(job.agentId, (entry) => entry.kind !== "handoff");
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: `${MAX_ATTEMPTS} continues already sent`, outcome: "gave-up" });
           continue;
         }
         // A shared reset must not turn into a burst: each account sends at most N per tick.
@@ -1035,7 +1056,7 @@ export function createEngine(
         }
         const snapshot = refreshed?.agent ?? null;
         if (!snapshot || snapshot.archivedAt) {
-          await dropRows(job.agentId, (entry) => entry.kind !== "handoff");
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "the agent was archived or deleted" });
           continue;
         }
         // Someone is already working in this agent; do not interrupt or queue behind it.
@@ -1044,12 +1065,12 @@ export function createEngine(
         // after its record was dismissed or pruned.
         const marked = snapshot.metadata?.[HANDED_OFF_KEY];
         if (marked !== undefined && marked !== null) {
-          await dropRows(job.agentId, (entry) => entry.kind !== "handoff");
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
           continue;
         }
         // The user wrote to the agent after this stop, so the stop is theirs to handle.
         if (job.baseline && snapshot.lastUserMessageAt && Date.parse(snapshot.lastUserMessageAt) > Date.parse(job.baseline)) {
-          await dropRows(job.agentId, (entry) => entry.kind !== "handoff");
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "the user wrote to the agent after the stop" });
           continue;
         }
         // Paseo may name a session after the stop that scheduled this row. Keep that name.
@@ -1202,7 +1223,7 @@ export function createEngine(
     // The task already moved. Continuing the source here would run it beside the replacement and
     // the next limit would hand the same task off again. Drop any stale resume row, keep the record.
     if (current.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) {
-      await dropRows(agentId, (entry) => entry.kind !== "handoff");
+      await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
       return { ok: false, error: "This session was handed off to another agent" };
     }
 
@@ -1217,17 +1238,32 @@ export function createEngine(
     }
     const snapshot = refreshed?.agent ?? null;
     if (!snapshot || snapshot.archivedAt) {
-      await dropRows(agentId, (entry) => entry.kind !== "handoff");
+      await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the agent was archived or deleted" });
       return { ok: false, error: "The agent is gone" };
     }
-    if (snapshot.status === "running") return { ok: false, error: "The agent is running" };
     const marked = snapshot.metadata?.[HANDED_OFF_KEY];
     if (marked !== undefined && marked !== null) {
-      await dropRows(agentId, (entry) => entry.kind !== "handoff");
+      await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
       return { ok: false, error: "This session was handed off to another agent" };
     }
+    // Confirming a limit whose reset is still ahead schedules the continue for that reset: sending
+    // now would only stop again and spend one of the tries.
+    if (job.kind === "confirm" && Date.parse(job.dueAt) > Date.now()) {
+      const scheduled = await serialize(async () => {
+        const list = await jobs();
+        const target = list.find((entry) => entry.agentId === agentId && entry.kind === "confirm" && entry.status === "pending");
+        if (!target || list.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) return false;
+        target.kind = "resume";
+        target.dueAt = new Date(Date.parse(target.dueAt) + jitter()).toISOString();
+        target.baseline = snapshot.lastUserMessageAt ?? null;
+        await saveJobs();
+        return true;
+      });
+      return scheduled ? { ok: true, error: null } : { ok: false, error: "Nothing is scheduled for this agent" };
+    }
+    if (snapshot.status === "running") return { ok: false, error: "The agent is running" };
     if (job.baseline && snapshot.lastUserMessageAt && Date.parse(snapshot.lastUserMessageAt) > Date.parse(job.baseline)) {
-      await dropRows(agentId, (entry) => entry.kind !== "handoff");
+      await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the user wrote to the agent after the stop" });
       return { ok: false, error: "You replied to this agent since the stop" };
     }
 
@@ -1237,7 +1273,7 @@ export function createEngine(
     // was being refreshed. Never send the continue prompt into that window.
     if (moving.has(agentId)) return { ok: false, error: "This session was handed off to another agent" };
     if ((await jobs()).some((entry) => entry.agentId === agentId && entry.kind === "handoff")) {
-      await dropRows(agentId, (entry) => entry.kind !== "handoff");
+      await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
       return { ok: false, error: "This session was handed off to another agent" };
     }
 
