@@ -1,7 +1,7 @@
 import { coolingUntil, isCooling, pruneAccounts, recordAccount, type Accounts } from "../shared/accounts";
 import { briefRequests, candidateTargets, HANDOFF_LEAD, handoffPrompt, parseChain, returnPrompt, targetSelector, type FallbackTarget } from "../shared/handoff";
 import { appendHistory, readHistory } from "./history";
-import type { HistoryEntry } from "../shared/history";
+import { recentHistory, type HistoryEntry } from "../shared/history";
 import { isLimitNotice, isStructuredLimit, isSubscriptionLimit, limitScope, parseResetAt } from "../shared/limit";
 import { parseUsage, rankByHeadroom, type UsageInfo } from "../shared/usage";
 import { DEFAULT_PROMPT, type Settings } from "../shared/settings";
@@ -129,6 +129,8 @@ export interface TurnEvent {
 
 /** After a send, a further limit this soon counts as the same stop and consumes an attempt. */
 const SAME_STOP_MS = 30 * 60_000;
+/** How Paseo prefixes the timeline echo of a failed turn. */
+const SYSTEM_ERROR_PREFIX = "[System Error]";
 /** Waiting after a failed send, by attempt number. */
 const SEND_BACKOFF_MS = [5, 15, 45].map((minutes) => minutes * 60_000);
 /** How long a transient rate limit (a bare 429 with no reset) waits before the same agent continues. */
@@ -248,7 +250,10 @@ export function createEngine(
 
   const jobs = async (): Promise<Job[]> => (state.jobs ??= await readJobs(store?.jobs));
   const accounts = async (): Promise<Accounts> => (state.accounts ??= pruneAccounts(await readAccounts(store?.accounts), new Date()));
-  const history = async (): Promise<HistoryEntry[]> => (state.history ??= await readHistory(store?.history));
+  // The file is read once, but the daemon can run for days: entries leave memory as they age, not
+  // only when the next outcome is written.
+  const history = async (): Promise<HistoryEntry[]> =>
+    (state.history = recentHistory(state.history ?? (await readHistory(store?.history))));
 
   /** A failed write is retried, and never leaves memory claiming something the file lacks. */
   const saveJobs = async (): Promise<void> => {
@@ -735,7 +740,12 @@ export function createEngine(
       (failed && isStructuredLimit(failed.message, failed.code) ? failed.message : null) ??
       turn.errors.find((text) => isLimitNotice(text)) ??
       null;
-    const heuristic = structured ? null : turn.assistant.find((text) => isLimitNotice(text)) ?? null;
+    // Paseo echoes every failed turn into the timeline as `[System Error] …`, with no turnId, so a
+    // turn that ends right after (a queued background-task notification) reads that echo as its
+    // own. The failed turn already reported the stop; the echo is not new prose.
+    const heuristic = structured
+      ? null
+      : turn.assistant.find((text) => !text.startsWith(SYSTEM_ERROR_PREFIX) && isLimitNotice(text)) ?? null;
     const notice = structured ?? heuristic;
     const now = new Date();
 
@@ -796,8 +806,17 @@ export function createEngine(
     if (!structured) {
       await serialize(async () => {
         const current = await jobs();
-        // A handoff may have been recorded while this notice was being read.
-        if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff")) return;
+        // A handoff may have been recorded while this notice was being read. A resume that a
+        // reported stop scheduled outranks prose: replacing it would leave nothing to send.
+        if (
+          current.some(
+            (entry) =>
+              entry.agentId === event.agent.id &&
+              (entry.kind === "handoff" || (entry.kind === "resume" && entry.status === "pending")),
+          )
+        ) {
+          return;
+        }
         state.jobs = [
           ...current.filter((entry) => entry.agentId !== event.agent.id),
           {

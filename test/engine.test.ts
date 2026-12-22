@@ -708,3 +708,61 @@ test("a resume records the session name Paseo shows", async () => {
   assert.equal((await readJobs(path))[0].title, "Plan the spring release");
   assert.equal((await engine.list()).history[0].title, "Plan the spring release");
 });
+
+test("history entries leave the list once they are a day old, without a restart", async (t) => {
+  const path = join(dir, "history-age.json");
+  const start = Date.parse("2026-12-07T10:00:00.000Z");
+  t.mock.timers.enable({ apis: ["Date"], now: start });
+  await appendHistory(
+    [{ at: new Date(start - 60_000).toISOString(), agentId: "agent-h", title: "Task", provider: "claude", outcome: "resumed", detail: null }],
+    `${path}.history`,
+  );
+  const engine = createEngine(async () => settings(), { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+
+  assert.equal((await engine.list()).history.length, 1, "read while fresh");
+
+  // The daemon keeps running; nothing new is recorded.
+  t.mock.timers.setTime(start + 24 * 3_600_000);
+  assert.equal((await engine.list()).history.length, 0);
+});
+
+test("a background-task turn right after a limit stop keeps the scheduled resume", async () => {
+  // Paseo echoes a failed turn into the timeline as `[System Error] …` with no turnId. When a
+  // queued background-task notification then runs a turn that ends at once, that echo is the
+  // tail of its timeline too. It must not turn the scheduled resume into a confirmation.
+  const path = join(dir, "trailing-turn.json");
+  const notice = "You've hit your 5-hour limit · resets 11:20am (Asia/Shanghai)";
+  const sent: string[] = [];
+  const api = fakeApi({ entries: [entry({ type: "assistant_message", text: `[System Error] ${notice}` })], sent });
+  const engine = createEngine(async () => settings(), { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+  const agent = { id: "agent-t", provider: "claude", title: "Translate", workspaceId: "wks-1", metadata: {} };
+
+  await engine.onTurnAfter(api, { agent, turnId: "turn-44", outcome: { kind: "failed", error: { message: notice } } });
+  await engine.onTurnAfter(api, { agent, turnId: "turn-45", outcome: { kind: "completed" } });
+
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+  assert.equal(stored.status, "pending");
+});
+
+test("limit prose never replaces a resume a reported stop scheduled", async () => {
+  const path = join(dir, "prose-after-stop.json");
+  const sent: string[] = [];
+  const failedApi = fakeApi({ sent });
+  const proseApi = fakeApi({
+    entries: [entry({ type: "assistant_message", text: "You've hit your usage limit. Try again in 2 hours." })],
+    sent,
+  });
+  const engine = createEngine(async () => settings(), { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+  const agent = { id: "agent-q", provider: "claude", title: "Plan", workspaceId: "wks-1", metadata: {} };
+
+  await engine.onTurnAfter(failedApi, {
+    agent,
+    turnId: "turn-1",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+  await engine.onTurnAfter(proseApi, { agent, turnId: "turn-2", outcome: { kind: "completed" } });
+
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+});
