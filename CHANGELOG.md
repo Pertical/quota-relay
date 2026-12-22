@@ -24,7 +24,9 @@
   reports back (a reload mid-review) is treated as failed after six hours. Automatic returns stop
   when the review is cancelled, the tries run out, or the original session was used since the
   handoff; the card says so and **Return** still works. The record of an archived original is
-  dropped, and idle handoff records expire after two weeks.
+  dropped, and so is the record of a chain whose replacements are all archived. Idle handoff
+  records expire after two weeks. An automatic return that cannot check whether the original was
+  used waits and retries, and stops after three tries.
 - Resume now and the timer can no longer send two continues to one agent. A limit stop that lands
   while a continue is being sent is still scheduled or handed off.
 - Dismissing a handoff while its replacement is starting no longer leaves the source blocked.
@@ -35,8 +37,12 @@
   such as `Etc/GMT+8` work, and an empty error message with a limit code still counts. The newest
   notice for an account always sets its cooldown, even when it names an earlier reset.
 - Usage with no percentage counts as unknown, not spent.
-- A read error no longer moves a valid state file aside; oversized files are set aside instead of
-  overwritten; temporary files are cleaned up after a failed write.
+- A state file that cannot be read is retried, and if it still fails a copy is kept before the
+  plugin starts empty, so the next save cannot erase waiting resumes. A read error no longer moves a
+  valid file aside; oversized files are set aside instead of overwritten; temporary files are cleaned
+  up after a failed write.
+- A handoff gives up on a provider's model list after five seconds instead of waiting on a hung
+  call while it holds the agent.
 - Keys and tokens are redacted before a request or title is clipped, so no fragment survives.
 - Settings: overlapping saves are refused, a save conflict reloads, unsaved text survives toggles,
   lengths are checked before saving, and **Reset** asks for a second tap. The screen shows when

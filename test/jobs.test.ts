@@ -76,3 +76,29 @@ test("an idle handoff record expires after two weeks; an active one is kept", ()
   ).map((job) => job.agentId);
   assert.deepEqual(kept.sort(), ["old-but-reviewed", "weekly"]);
 });
+
+test("a jobs file that is briefly unreadable is read on a retry, not replaced by an empty schedule", async () => {
+  const { mkdtempSync, chmodSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { readJobs, writeJobs } = await import("../server/jobs");
+  const path = join(mkdtempSync(join(tmpdir(), "quota-relay-read-")), "jobs.json");
+  await writeJobs([make({ agentId: "kept", status: "pending", sentAt: null, dueAt: new Date(Date.now() + 60_000).toISOString() })], path);
+  chmodSync(path, 0o000);
+  setTimeout(() => chmodSync(path, 0o600), 100);
+
+  const jobs = await readJobs(path);
+
+  assert.deepEqual(jobs.map((job) => job.agentId), ["kept"]);
+});
+
+test("a jobs file that stays unreadable yields an empty schedule without throwing", async () => {
+  const { mkdtempSync, mkdirSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { readJobs } = await import("../server/jobs");
+  const path = join(mkdtempSync(join(tmpdir(), "quota-relay-read-")), "jobs.json");
+  mkdirSync(path); // reading a directory fails with EISDIR on every attempt
+
+  assert.deepEqual(await readJobs(path), []);
+});

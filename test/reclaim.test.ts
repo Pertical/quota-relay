@@ -912,3 +912,18 @@ test("automatic returns stop after repeated unreadable reply checks", async () =
   assert.ok(stopped.returnStoppedAt);
   assert.equal(base.sent.length, 0);
 });
+
+test("a handoff record whose replacements are all archived is dropped instead of polled forever", async () => {
+  const path = join(dir, "return-replacements-gone.json");
+  await writeJobs([handoffJob()], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", archivedAt: new Date().toISOString() },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path)).length, 0);
+});

@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Accounts } from "../shared/accounts";
-import { MAX_STATE_BYTES, quarantine, storePath } from "./jobs";
+import { quarantine, readStateText, storePath } from "./jobs";
 
 const FileSchema = z.object({
   version: z.literal(1),
@@ -19,19 +19,8 @@ export function accountsPath(): string {
 
 /** Account cooldowns outlive a plugin restart: a 5-hour window is longer than a reload. */
 export async function readAccounts(path = accountsPath()): Promise<Accounts> {
-  let raw: string;
-  try {
-    if ((await stat(path)).size > MAX_STATE_BYTES) {
-      await quarantine(path, "file is implausibly large");
-      return {};
-    }
-    raw = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.error("[quota-relay] could not read accounts", (error as { code?: string }).code ?? "error");
-    }
-    return {};
-  }
+  const raw = await readStateText(path, "accounts");
+  if (raw === null) return {};
   try {
     return FileSchema.parse(JSON.parse(raw)).accounts as Accounts;
   } catch (error) {

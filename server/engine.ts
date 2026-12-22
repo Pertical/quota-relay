@@ -126,6 +126,9 @@ const MAX_RETURN_ATTEMPTS = 3;
 const REVIEW_STALL_MS = 6 * 3_600_000;
 const RETURN_SOURCE_GONE = "The original agent is gone";
 const RETURN_SOURCE_USED = "The original session was used since the handoff";
+const RETURN_REPLACEMENT_GONE = "The replacement is gone";
+/** How long a handoff waits on Paseo for a provider's models while it holds the agent's claim. */
+const MODEL_LOOKUP_MS = 5_000;
 const RETURN_SOURCE_UNKNOWN = "Could not verify whether the original session was used";
 /** How long a due resume may wait on an unreadable timeline before it is dropped. */
 const UNREADABLE_GIVE_UP_MS = 60 * 60_000;
@@ -217,6 +220,15 @@ function editedPath(item: TimelineItem | null): string | null {
   const detail = (item as { detail?: { type?: unknown; filePath?: unknown } }).detail;
   if (detail?.type !== "edit" && detail?.type !== "write") return null;
   return typeof detail.filePath === "string" && detail.filePath.length > 0 ? detail.filePath : null;
+}
+
+/** Rejects when `work` takes longer than `ms`, so a hung daemon call cannot hold a claim forever. */
+function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error(`${label} timed out`), { code: "TIMEOUT" })), ms);
+  });
+  return Promise.race([work, timeout]).finally(() => clearTimeout(timer));
 }
 
 const backoff = (attempts: number): number => SEND_BACKOFF_MS[Math.min(Math.max(attempts, 1), SEND_BACKOFF_MS.length) - 1];
@@ -473,7 +485,7 @@ export function createEngine(
     let model: string | null = null;
     if (typeof providers.snapshot === "function") {
       try {
-        const snapshot = await providers.snapshot({});
+        const snapshot = await withTimeout(providers.snapshot({}), MODEL_LOOKUP_MS, "snapshot");
         const entry = snapshot?.entries?.find((item) => item?.provider === target.provider);
         model = pickModel(entry?.models);
       } catch (error) {
@@ -482,7 +494,7 @@ export function createEngine(
     }
     if (!model && providers.listModels) {
       try {
-        const result = await providers.listModels(target.provider);
+        const result = await withTimeout(providers.listModels(target.provider), MODEL_LOOKUP_MS, "listModels");
         model = pickModel(result?.models);
       } catch (error) {
         console.error(`[quota-relay] could not list models for ${target.provider}`, codeOf(error));
@@ -790,7 +802,7 @@ export function createEngine(
       if (agent.status === "running") return { ok: false, error: "The replacement is still working" };
       latest = { id, agent };
     }
-    if (!latest) return { ok: false, error: "The replacement is gone" };
+    if (!latest) return { ok: false, error: RETURN_REPLACEMENT_GONE };
 
     const context = await replacementContext(api, latest.id);
     const prompt = returnPrompt({
@@ -1522,10 +1534,12 @@ export function createEngine(
           const result = await sendReturn(api, job, settings, now);
           if (result.ok) {
             perAccount.set(job.provider, (perAccount.get(job.provider) ?? 0) + 1);
-          } else if (result.error === RETURN_SOURCE_GONE) {
-            // Nothing can ever return to an archived or deleted original; stop polling it.
+          } else if (result.error === RETURN_SOURCE_GONE || result.error === RETURN_REPLACEMENT_GONE) {
+            // Nothing can ever return to an archived original, or review a chain whose replacements
+            // are all archived; stop polling it. The source's marker still blocks a second handoff.
             await dropRows(job.agentId, (entry) => entry.kind === "handoff");
-            console.error(`[quota-relay] dropped the handoff record for ${job.agentId}: the original agent is gone`);
+            const what = result.error === RETURN_SOURCE_GONE ? "the original agent is gone" : "every replacement is gone";
+            console.error(`[quota-relay] dropped the handoff record for ${job.agentId}: ${what}`);
           } else if (result.error === RETURN_SOURCE_USED) {
             await stopAutomaticReturns(job.agentId, "the original session was used since the handoff", now);
           } else if (result.error === RETURN_SOURCE_UNKNOWN) {

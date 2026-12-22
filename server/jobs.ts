@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -69,21 +69,47 @@ export async function quarantine(path: string, reason: unknown): Promise<void> {
   }
 }
 
+/** Attempts at reading a state file before giving up on it, and the pause between them. */
+const READ_ATTEMPTS = 3;
+const READ_RETRY_MS = 200;
+
+/**
+ * The text of a state file, or null when there is nothing usable to read. A missing file is
+ * normal. A file that cannot be read (too many open files, a permission change) is retried
+ * briefly; if it still fails, a copy is kept before the caller starts empty, because the next save
+ * would otherwise overwrite rows that were only unreadable for a moment.
+ */
+export async function readStateText(path: string, label: string): Promise<string | null> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      if ((await stat(path)).size > MAX_STATE_BYTES) {
+        await quarantine(path, "file is implausibly large");
+        return null;
+      }
+      return await readFile(path, "utf8");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return null;
+      if (attempt < READ_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, READ_RETRY_MS));
+        continue;
+      }
+      const copy = `${path}.unreadable-${Date.now()}`;
+      try {
+        await copyFile(path, copy);
+        console.error(`[quota-relay] could not read ${label} (${code ?? "error"}); kept a copy at ${copy}`);
+      } catch {
+        console.error(`[quota-relay] could not read ${label} (${code ?? "error"}), nor copy it aside`);
+      }
+      return null;
+    }
+  }
+}
+
 /** Reads the jobs that still validate; one damaged row does not hide the rest. */
 export async function readJobs(path = storePath()): Promise<Job[]> {
-  let raw: string;
-  try {
-    if ((await stat(path)).size > MAX_STATE_BYTES) {
-      await quarantine(path, "file is implausibly large");
-      return [];
-    }
-    raw = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.error("[quota-relay] could not read jobs", (error as { code?: string }).code ?? "error");
-    }
-    return [];
-  }
+  const raw = await readStateText(path, "jobs");
+  if (raw === null) return [];
   try {
     const file = FileSchema.parse(JSON.parse(raw));
     return file.jobs.flatMap((entry) => {

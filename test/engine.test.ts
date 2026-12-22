@@ -1216,3 +1216,45 @@ test("a due resume whose timeline stays unreadable is dropped after an hour, wit
   assert.equal((await readJobs(path)).length, 0);
   assert.match((await readHistory(`${path}.history`))[0].detail ?? "", /could not be read/);
 });
+
+test("a hung model lookup gives up after five seconds and the stop falls back to a resume", async () => {
+  const path = join(dir, "model-lookup-hang.json");
+  const created: string[] = [];
+  const api = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    providers: { snapshot: () => new Promise(() => {}) },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts: { config: { provider: string } }) => {
+            created.push(opts.config.provider);
+            return { id: "agent-new" };
+          },
+        },
+      }),
+    },
+  } as unknown as EngineApi;
+  const engine = createEngine(async () => settings({ autoSwitch: true, fallbackChain: "codex" }), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  const started = Date.now();
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-m", provider: "claude", title: "T", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-m",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  assert.ok(Date.now() - started < 8_000);
+  assert.deepEqual(created, []);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+});
