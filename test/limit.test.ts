@@ -10,6 +10,17 @@ test("a provider usage-limit notice is recognised with its relative reset", () =
   assert.equal(parseResetAt(text, now)?.toISOString(), "2026-11-25T04:10:00.000Z");
 });
 
+test("relative resets in days and weeks parse instead of falling back to minutes", () => {
+  assert.equal(
+    parseResetAt("You've hit your weekly limit. Resets in 2 days.", now)?.toISOString(),
+    "2026-11-27T02:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your limit. Try again in 1 week.", now)?.toISOString(),
+    "2026-12-02T02:00:00.000Z",
+  );
+});
+
 test("a quoted notice is not this turn's stop", () => {
   for (const text of [
     "> You've hit your usage limit. Try again in 2 hours.",
@@ -61,6 +72,20 @@ test("a named zone in the notice is honoured, not the daemon's local time", () =
   );
 });
 
+test("a valid named zone after an unrelated parenthetical is still used", () => {
+  assert.equal(
+    parseResetAt("You've hit your limit (weekly) · resets 3pm (Asia/Tokyo)", now)?.toISOString(),
+    "2026-11-25T06:00:00.000Z",
+  );
+});
+
+test("a named IANA zone with a numeric offset name is accepted", () => {
+  assert.equal(
+    parseResetAt("You've hit your limit · resets 3pm (Etc/GMT+8)", new Date("2026-11-25T02:00:00.000Z"))?.toISOString(),
+    "2026-11-25T23:00:00.000Z",
+  );
+});
+
 test("a zone that crosses DST uses the offset in effect at the reset", () => {
   // 2026-03-08 is the US spring-forward day: 3pm New York is 19:00Z (EDT), not 20:00Z (EST).
   const beforeDst = new Date("2026-03-08T12:00:00.000Z");
@@ -85,6 +110,12 @@ test("the limit scope is read from the notice", () => {
 
 test("a reset beyond the horizon is not believed", () => {
   assert.equal(parseResetAt("resets at 2099-01-01T00:00:00Z", now), null);
+});
+
+test("a stray far-future token does not hide a later clock reset", () => {
+  const reset = parseResetAt("rate limit exceeded. Request 1900000000. Resets 3pm", now);
+  assert.ok(reset);
+  assert.equal(reset.getHours(), 15);
 });
 
 test("a long number that is not an epoch is not a date", () => {

@@ -6,6 +6,7 @@ import { after, test } from "node:test";
 import { createEngine, type EngineApi, type Settings } from "../server/engine";
 import { appendHistory, readHistory } from "../server/history";
 import { readJobs, writeJobs, type Job } from "../server/jobs";
+import { writeAccounts } from "../server/accounts-store";
 
 /** A timeline entry in the shape Paseo sends: the item nested under `item`, the turn beside it. */
 const entry = (item: Record<string, unknown>, turnId?: string) => ({ provider: "claude", turnId, item, timestamp: "", seqStart: 0, seqEnd: 0 });
@@ -40,7 +41,7 @@ const job = (over: Partial<Job> = {}): Job => ({
   ...over,
 });
 
-function api(snapshot: Record<string, unknown>, sent: string[]): EngineApi {
+function api(snapshot: Record<string, unknown>, sent: string[], entries: unknown[] = []): EngineApi {
   return {
     agents: {
       ref: () => ({
@@ -48,15 +49,15 @@ function api(snapshot: Record<string, unknown>, sent: string[]): EngineApi {
         send: async (text: string) => {
           sent.push(text);
         },
-        timeline: { refetch: async () => ({ entries: [] }) },
+        timeline: { refetch: async () => ({ entries }) },
       }),
     },
   };
 }
 
-async function engineAt(path: string, value: Settings, snapshot: Record<string, unknown>, sent: string[]) {
+async function engineAt(path: string, value: Settings, snapshot: Record<string, unknown>, sent: string[], entries: unknown[] = []) {
   const engine = createEngine(async () => value, { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
-  return { engine, target: api(snapshot, sent) };
+  return { engine, target: api(snapshot, sent, entries) };
 }
 
 test("a due resume is sent once to an idle agent", async () => {
@@ -89,7 +90,13 @@ test("a message from the user cancels the resume", async () => {
   const path = join(dir, "user.json");
   await writeJobs([job()], path);
   const sent: string[] = [];
-  const { engine, target } = await engineAt(path, settings(), { status: "idle", lastUserMessageAt: "2026-11-25T02:00:00.000Z" }, sent);
+  const { engine, target } = await engineAt(
+    path,
+    settings(),
+    { status: "idle", lastUserMessageAt: "2026-11-25T02:00:00.000Z" },
+    sent,
+    [entry({ type: "user_message", text: "Work on something else." })],
+  );
 
   await engine.tick(target);
 
@@ -402,6 +409,41 @@ test("a reset is scheduled at the stated time plus jitter, and records the accou
   assert.equal(accounts.accounts["claude-work"].resetAt, resetIso);
 });
 
+test("a resume follows the reset the newest notice states, not an older longer cooldown", async () => {
+  const path = join(dir, "longer-cooldown.json");
+  const cooldown = new Date(Date.now() + 5 * 3_600_000);
+  const noticeReset = new Date(Date.now() + 3_600_000);
+  await writeAccounts(
+    { "claude-work": { resetAt: cooldown.toISOString(), scope: "weekly", updatedAt: new Date().toISOString() } },
+    `${path}.accounts`,
+  );
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "error", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-cooldown", provider: "claude-work", title: "Task", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-cooldown",
+    outcome: { kind: "failed", error: { message: `You've hit your limit. Resets at ${noticeReset.toISOString()}` } },
+  });
+
+  const [stored] = await readJobs(path);
+  const due = Date.parse(stored.dueAt);
+  assert.ok(due >= noticeReset.getTime(), "waits for the stated reset");
+  assert.ok(due <= noticeReset.getTime() + 60_000, "an older, longer record does not hold it back");
+});
+
 test("by default the brief carries the user's request but not the agent's output", async () => {
   const path = join(dir, "private.json");
   const created: Array<{ prompt: string }> = [];
@@ -453,6 +495,10 @@ const fakeApi = (options: {
   entries?: unknown[];
   sent?: string[];
   created?: string[];
+  createdTitles?: string[];
+  usage?: unknown;
+  providerSnapshot?: { entries?: Array<{ provider?: unknown; models?: unknown } | null> } | null;
+  providerModels?: Record<string, { models?: unknown } | null>;
   names?: Array<{ id: string; title: string | null; workspaceName?: string | null; projectName?: string | null }>;
 }): EngineApi => ({
   agents: {
@@ -475,11 +521,98 @@ const fakeApi = (options: {
       agents: {
         create: async (opts) => {
           options.created?.push(opts.config.provider);
+          options.createdTitles?.push(opts.title ?? "");
           return { id: "agent-created" };
         },
       },
     }),
   },
+  providers: options.usage || options.providerSnapshot || options.providerModels
+    ? {
+        ...(options.usage ? { listUsage: async () => options.usage } : {}),
+        ...(options.providerSnapshot ? { snapshot: async () => options.providerSnapshot ?? null } : {}),
+        ...(options.providerModels
+          ? { listModels: async (provider: string) => options.providerModels?.[provider] ?? { models: [] } }
+          : {}),
+      }
+    : undefined,
+});
+
+test("a default-model fallback resolves the provider's default model for Paseo", async () => {
+  const path = join(dir, "resolve-default-model.json");
+  const created: string[] = [];
+  const api = fakeApi({
+    created,
+    providerSnapshot: {
+      entries: [
+        {
+          provider: "codex",
+          models: [
+            { id: "gpt-5", isSelectable: true },
+            { id: "gpt-6", isDefault: true },
+            { id: "hidden", isDefault: true, isSelectable: false },
+          ],
+        },
+      ],
+    },
+  });
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "codex" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-default", provider: "claude", title: "Task", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-default",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  assert.deepEqual(created, ["codex/gpt-6"]);
+});
+
+test("a fallback with no resolvable model is skipped for the next target", async () => {
+  const path = join(dir, "resolve-next-model.json");
+  const created: string[] = [];
+  const api = fakeApi({
+    created,
+    providerSnapshot: { entries: [{ provider: "codex", models: [] }] },
+    providerModels: { deepseek: { models: [{ id: "deepseek-chat" }] } },
+  });
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "codex, deepseek" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-skip", provider: "claude", title: "Task", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-skip",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  assert.deepEqual(created, ["deepseek/deepseek-chat"]);
+});
+
+test("a long source title is clipped to Paseo's explicit title limit", async () => {
+  const path = join(dir, "long-title.json");
+  const createdTitles: string[] = [];
+  const api = fakeApi({
+    createdTitles,
+    providerSnapshot: { entries: [{ provider: "codex", models: [{ id: "gpt-6" }] }] },
+  });
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "codex" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-title", provider: "claude", title: "x".repeat(260), workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-title",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  assert.equal(createdTitles.length, 1);
+  assert.ok(createdTitles[0].length <= 200);
+  assert.ok(createdTitles[0].length > 0);
 });
 
 test("limit-like prose in an assistant message only queues a confirmation", async () => {
@@ -544,6 +677,23 @@ test("two concurrent ticks send once", async () => {
   assert.equal(sent.length, 1);
 });
 
+test("two concurrent Resume now calls send once", async () => {
+  const path = join(dir, "resume-now-race.json");
+  await writeJobs([job()], path);
+  const sent: string[] = [];
+  const api = fakeApi({ sent });
+  const engine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  const results = await Promise.all([engine.resumeNow(api, "agent-1"), engine.resumeNow(api, "agent-1")]);
+
+  assert.equal(sent.length, 1);
+  assert.equal(results.filter((result) => result.ok).length, 1);
+});
+
 test("resume now refuses a running agent", async () => {
   const path = join(dir, "running-now.json");
   await writeJobs([job()], path);
@@ -603,6 +753,62 @@ test("rebalance sends the task to the account with the most quota left", async (
   });
 
   assert.deepEqual(created, ["codex"], "codex has the most headroom");
+});
+
+test("a handoff skips an account Paseo reports out of quota even without rebalancing", async () => {
+  const path = join(dir, "skip-spent.json");
+  const created: string[] = [];
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const api = fakeApi({
+    created,
+    usage: {
+      providers: [
+        { providerId: "claude-personal", status: "available", windows: [{ remainingPct: 0, resetsAt: future }] },
+        { providerId: "codex", status: "available", windows: [{ remainingPct: 80, resetsAt: future }] },
+      ],
+    },
+  });
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "claude-personal, codex" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-spent", provider: "claude-work", title: "Task", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-spent",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  assert.deepEqual(created, ["codex"]);
+});
+
+test("when every fallback account is reported out of quota the task waits instead of moving", async () => {
+  const path = join(dir, "all-spent.json");
+  const created: string[] = [];
+  const future = new Date(Date.now() + 3_600_000).toISOString();
+  const api = fakeApi({
+    created,
+    usage: {
+      providers: [
+        { providerId: "claude-personal", status: "available", windows: [{ remainingPct: 0, resetsAt: future }] },
+        { providerId: "codex", status: "available", windows: [{ remainingPct: 0, resetsAt: future }] },
+      ],
+    },
+  });
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "claude-personal, codex" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-all-spent", provider: "claude-work", title: "Task", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-all-spent",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  assert.deepEqual(created, []);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
 });
 
 test("the waiting list shows the session name Paseo currently displays", async () => {
@@ -745,6 +951,49 @@ test("a background-task turn right after a limit stop keeps the scheduled resume
   assert.equal(stored.status, "pending");
 });
 
+test("an automatic task hand-back after a limit stop does not cancel the scheduled resume", async () => {
+  const path = join(dir, "handback-resume.json");
+  await writeJobs([job({ baseline: "2026-11-25T01:00:00.000Z" })], path);
+  const sent: string[] = [];
+  const api = fakeApi({
+    snapshot: { status: "idle", lastUserMessageAt: "2026-11-25T01:30:00.000Z" },
+    entries: [entry({ type: "user_message", text: "<task-notification>\nA subagent finished.\n</task-notification>" })],
+    sent,
+  });
+  const engine = createEngine(async () => settings(), { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 1);
+  assert.equal((await readJobs(path))[0].status, "sent");
+});
+
+test("a real message followed by an automatic hand-back still cancels the resume", async () => {
+  const path = join(dir, "user-then-handback.json");
+  await writeJobs([job({ baseline: "2026-11-25T01:00:00.000Z" })], path);
+  const sent: string[] = [];
+  const timed = (text: string, timestamp: string) => ({
+    provider: "claude",
+    turnId: "turn-1",
+    timestamp,
+    item: { type: "user_message", text },
+  });
+  const api = fakeApi({
+    snapshot: { status: "idle", lastUserMessageAt: "2026-11-25T01:40:00.000Z" },
+    entries: [
+      timed("Work on the other paper instead.", "2026-11-25T01:20:00.000Z"),
+      timed("<task-notification>\nA subagent finished.\n</task-notification>", "2026-11-25T01:40:00.000Z"),
+    ],
+    sent,
+  });
+  const engine = createEngine(async () => settings(), { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  assert.deepEqual(await readJobs(path), []);
+});
+
 test("limit prose never replaces a resume a reported stop scheduled", async () => {
   const path = join(dir, "prose-after-stop.json");
   const sent: string[] = [];
@@ -816,14 +1065,154 @@ test("a continue the timer drops is kept in history with the reason", async () =
     settings(),
     { status: "idle", lastUserMessageAt: "2026-11-25T02:00:00.000Z" },
     sent,
+    [entry({ type: "user_message", text: "Work on something else." })],
   );
 
   await engine.tick(target);
 
   assert.equal(sent.length, 0);
   assert.equal((await readJobs(path)).length, 0);
-  const [entry] = await readHistory(`${path}.history`);
-  assert.equal(entry.outcome, "cancelled");
-  assert.equal(entry.agentId, "agent-d");
-  assert.match(entry.detail ?? "", /user wrote/);
+  const [dropped] = await readHistory(`${path}.history`);
+  assert.equal(dropped.outcome, "cancelled");
+  assert.equal(dropped.agentId, "agent-d");
+  assert.match(dropped.detail ?? "", /user wrote/);
+});
+
+test("a transient timeline read failure keeps the scheduled resume instead of dropping it", async () => {
+  const path = join(dir, "user-unknown.json");
+  await writeJobs([job()], path);
+  const sent: string[] = [];
+  const base = fakeApi({
+    snapshot: { status: "idle", lastUserMessageAt: "2026-11-25T02:00:00.000Z" },
+    sent,
+  });
+  const failing: EngineApi = {
+    agents: {
+      ...base.agents,
+      ref: (id) => ({
+        ...base.agents.ref(id),
+        timeline: {
+          refetch: async () => {
+            throw new Error("offline");
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings(), { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+
+  await engine.tick(failing);
+
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path)).length, 1);
+  assert.equal((await readJobs(path))[0].status, "pending");
+});
+
+test("Resume now keeps the scheduled row when it cannot verify the user reply", async () => {
+  const path = join(dir, "resume-now-unknown.json");
+  await writeJobs([job()], path);
+  const sent: string[] = [];
+  const base = fakeApi({
+    snapshot: { status: "idle", lastUserMessageAt: "2026-11-25T02:00:00.000Z" },
+    sent,
+  });
+  const failing: EngineApi = {
+    agents: {
+      ...base.agents,
+      ref: (id) => ({
+        ...base.agents.ref(id),
+        timeline: {
+          refetch: async () => {
+            throw new Error("offline");
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings(), { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+
+  const result = await engine.resumeNow(failing, "agent-1");
+
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /verify/);
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path)).length, 1);
+});
+
+test("a limit stop that lands while a continue is being sent is still handed off", async () => {
+  const path = join(dir, "stop-during-send.json");
+  await writeJobs([job({ agentId: "agent-s" })], path);
+  const created: string[] = [];
+  let engine!: ReturnType<typeof createEngine>;
+  let hook: Promise<void> | null = null;
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: "2026-11-25T01:00:00.000Z" } }),
+        send: async () => {
+          // The continued turn fails at once; its hook runs to the end before send resolves, so
+          // the send is still in flight while the stop is handled.
+          hook = engine.onTurnAfter(api, {
+            agent: { id: "agent-s", provider: "claude", title: "T", workspaceId: "wks-1", metadata: {} },
+            turnId: "turn-2",
+            outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+          });
+          await hook;
+        },
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    providers: {
+      snapshot: async () => ({ entries: [{ provider: "codex", status: "ready", models: [{ id: "gpt-6", isDefault: true }] }] }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts) => {
+            created.push(opts.config.provider);
+            return { id: "agent-new" };
+          },
+        },
+      }),
+    },
+  } as EngineApi;
+  engine = createEngine(async () => settings({ autoSwitch: true, fallbackChain: "codex/gpt-6" }), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  await engine.tick(api);
+  await hook;
+
+  assert.deepEqual(created, ["codex/gpt-6"]);
+  assert.ok((await readJobs(path)).some((row) => row.kind === "handoff"));
+});
+
+test("a due resume whose timeline stays unreadable is dropped after an hour, with the reason", async () => {
+  const path = join(dir, "unreadable.json");
+  await writeJobs([job({ agentId: "agent-u", dueAt: new Date(Date.now() - 2 * 3_600_000).toISOString() })], path);
+  const sent: string[] = [];
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: "2026-11-25T02:00:00.000Z" } }),
+        send: async (text: string) => {
+          sent.push(text);
+        },
+        timeline: {
+          refetch: async () => {
+            throw Object.assign(new Error("timeout"), { code: "TIMEOUT" });
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings(), { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path)).length, 0);
+  assert.match((await readHistory(`${path}.history`))[0].detail ?? "", /could not be read/);
 });

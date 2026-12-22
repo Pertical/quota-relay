@@ -1,7 +1,7 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { useRpc, useSettings } from "@getpaseo/plugin/client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { useMemo } from "react";
+import { useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { groupByProject } from "../shared/group";
 import { cancelRpc, listRpc, resumeNowRpc, returnNowRpc, waitingJobs, type JobView } from "../shared/rpc";
@@ -41,6 +41,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   const returnNow = useRpc(returnNowRpc);
   const settings = useSettings(relaySettings);
   const queryClient = useQueryClient();
+  const [saveError, setSaveError] = useState<string | null>(null);
 
   const data = useQuery({ queryKey: QUERY_KEY, queryFn: () => list({}), refetchInterval: 15_000 });
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: QUERY_KEY });
@@ -52,10 +53,17 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   const sendNow = useMutation({ mutationFn: (agentId: string) => resumeNow({ agentId }), onSuccess: invalidate });
   const sendReturn = useMutation({ mutationFn: (agentId: string) => returnNow({ agentId }), onSuccess: invalidate });
 
-  const enabled = settings.status === "ready" ? settings.values.enabled : true;
+  const settingsReady = settings.status === "ready";
+  const enabled = settingsReady && settings.values.enabled;
   const toggle = () => {
-    if (settings.status !== "ready") return;
-    void settings.save({ ...settings.values, enabled: !settings.values.enabled }, settings.revision);
+    if (settings.status !== "ready" || settings.saving) return;
+    setSaveError(null);
+    void settings.save({ ...settings.values, enabled: !settings.values.enabled }, settings.revision).then(async (ok) => {
+      if (!ok) {
+        setSaveError("Could not save the automatic resume setting");
+        await settings.reload().catch(() => undefined);
+      }
+    });
   };
 
   const styles = useMemo(
@@ -94,6 +102,12 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   // A refused resume returns its reason; a transport failure throws.
   const sendError = sendNow.data?.error ?? (sendNow.error ? "Could not reach the daemon" : null);
   const returnError = sendReturn.data?.error ?? (sendReturn.error ? "Could not reach the daemon" : null);
+  const cancelError = cancelJob.error
+    ? "Could not reach the daemon"
+    : cancelJob.data && !cancelJob.data.ok
+      ? "Nothing to cancel; the list was out of date"
+      : null;
+  const actionError = sendError ?? returnError ?? cancelError ?? saveError;
   const pending = waitingJobs(jobs);
   // Same-project sessions share one heading, so two "continue" sessions are distinguishable.
   const pendingGroups = groupByProject(pending);
@@ -109,14 +123,23 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
       <View style={styles.row}>
         <View style={{ gap: 2, flexShrink: 1 }}>
           <Text style={styles.name}>Automatic resumes</Text>
-          <Text style={styles.detail}>{enabled ? "On" : "Off — nothing is scheduled or sent"}</Text>
+          <Text style={styles.detail}>
+            {settingsReady
+              ? enabled
+                ? "On"
+                : "Off — nothing is scheduled or sent"
+              : settings.status === "loading"
+                ? "Loading settings…"
+                : "Settings are unavailable"}
+          </Text>
         </View>
         <Pressable
           accessibilityRole="switch"
           accessibilityState={{ checked: enabled }}
           accessibilityLabel="Automatic resumes"
+          disabled={!settingsReady || settings.saving}
           onPress={toggle}
-          style={[styles.button, enabled ? styles.primary : null]}
+          style={[styles.button, enabled ? styles.primary : null, !settingsReady ? { opacity: 0.5 } : null]}
         >
           <Text style={enabled ? styles.primaryText : styles.buttonText}>{enabled ? "On" : "Off"}</Text>
         </Pressable>
@@ -186,13 +209,21 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
             <Text style={styles.name}>{job.title ?? job.agentId.slice(0, 8)}</Text>
             <Text style={styles.detail}>
               {job.returnedAt
-                ? "returned to the original session · review in progress"
+                ? job.reviewedAt
+                  ? "reviewed the replacement · archiving it once it is idle"
+                  : job.returnRetryAt
+                    ? "returned to the original session · the review did not complete — retry"
+                    : "returned to the original session · review in progress"
                 : job.status === "pending"
-                  ? `${job.provider} ran out · starting a new agent`
-                  : `${job.provider} ran out · a new agent continues the task`}
+                  ? job.handoffAgentId || Date.parse(job.dueAt) > Date.now() - 120_000
+                    ? `${job.provider} ran out · starting a new agent`
+                    : `${job.provider} ran out · the handoff was interrupted; check for a new agent before dismissing`
+                  : job.returnStoppedAt
+                    ? `${job.provider} ran out · a new agent continues the task · automatic return stopped, use Return`
+                    : `${job.provider} ran out · a new agent continues the task`}
             </Text>
             <View style={styles.actions}>
-              {job.returnedAt || !job.handoffAgentId ? null : (
+              {!job.handoffAgentId || job.reviewedAt || (job.returnedAt && !job.returnRetryAt) ? null : (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={`Return ${sessionName(job)} to its original session`}
@@ -242,7 +273,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
         </>
       ) : null}
 
-      {sendError || returnError ? <Text style={styles.danger}>{sendError ?? returnError}</Text> : null}
+      {actionError ? <Text style={styles.danger}>{actionError}</Text> : null}
     </ScrollView>
   );
 }

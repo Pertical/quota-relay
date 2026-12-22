@@ -76,6 +76,11 @@ test("a limit reported only as an error item in the turn is detected", async () 
   assert.equal(created.length, 1);
 });
 
+test("a limit error code with an empty message still schedules the stop", async () => {
+  const { created } = await run([], { kind: "failed", error: { message: "", code: "usage_limit_reached" } });
+  assert.equal(created.length, 1);
+});
+
 test("a transient 429 waits briefly on the same agent instead of switching", async () => {
   const before = Date.now();
   const { created, jobs } = await run([], { kind: "failed", error: { message: "429 Too Many Requests", code: "rate_limit_error" } });
@@ -95,6 +100,21 @@ test("the plugin's own continue prompt is never quoted as the user's request", a
   );
   assert.match(created[0].prompt, /Refactor the auth module\./);
   assert.doesNotMatch(created[0].prompt, /Continue the unfinished work/);
+});
+
+test("the plugin's return brief is never quoted as the user's request", async () => {
+  const { created } = await run(
+    [
+      entry({ type: "user_message", text: "Refactor the auth module." }, "turn-0"),
+      entry({
+        type: "user_message",
+        text: "Your account has quota again. While it was out, another agent (codex) continued this task in the same working directory.",
+      }),
+    ],
+    LIMIT,
+  );
+  assert.match(created[0].prompt, /Refactor the auth module\./);
+  assert.doesNotMatch(created[0].prompt, /Your account has quota again/);
 });
 
 test("a second hop passes on the requests the first brief carried", async () => {
@@ -123,6 +143,21 @@ test("the brief names the working directory and the files edited, relative to it
   assert.match(created[0].prompt, /working in \/repo\/packages\/api/);
   assert.match(created[0].prompt, /- src\/parser\.ts/);
   assert.doesNotMatch(created[0].prompt, /README/, "files only read are not listed");
+});
+
+test("automatic task hand-backs are not copied into the brief as user requests", async () => {
+  const { created } = await run(
+    [
+      entry({ type: "user_message", text: "Fix the failing parser tests." }),
+      entry({ type: "user_message", text: "<task-notification>\nA subagent finished.\n</task-notification>" }),
+      entry({ type: "user_message", text: "<agent-message>helper result</agent-message>" }),
+      entry({ type: "user_message", text: "Another Claude session sent a message: hello" }),
+    ],
+    LIMIT,
+  );
+  assert.equal(created.length, 1);
+  assert.match(created[0].prompt, /Fix the failing parser tests\./);
+  assert.doesNotMatch(created[0].prompt, /task-notification|agent-message|Another Claude session/);
 });
 
 test("a handoff carries an idempotency key for the stop", async () => {
@@ -532,4 +567,57 @@ test("a later limit during an in-flight handoff starts nothing else", async () =
   const [stored] = await readJobs(path);
   assert.equal(stored.kind, "handoff");
   assert.equal(stored.status, "pending");
+});
+
+test("dismissing an in-flight handoff does not leave a durable marker with no record", async () => {
+  const path = join(dir, "dismiss-in-flight.json");
+  let entered!: () => void;
+  const atCreate = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const metadata: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
+  const api: EngineApi = {
+    agents: {
+      ref: (agentId) => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        setMetadata: async (patch) => {
+          metadata.push({ agentId, patch });
+        },
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Keep going" })] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            entered();
+            await gate;
+            return { id: "agent-new" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(
+    async () => ({ ...settings, fallbackChain: "codex/gpt-6-astra" }),
+    { jobs: path, accounts: `${path}.a`, history: `${path}.h` },
+  );
+  const running = engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-in-flight",
+    outcome: LIMIT,
+  });
+
+  await atCreate;
+  assert.equal(await engine.cancel("agent-1", "handoff"), true);
+  release();
+  await running;
+
+  assert.deepEqual(await readJobs(path), []);
+  assert.deepEqual(metadata, []);
 });

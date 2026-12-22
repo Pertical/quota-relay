@@ -15,6 +15,32 @@
   archived, the user wrote to it, the task moved, or it ran out of tries, the reason is logged and
   shown in history as **Cancelled** or **Gave up**.
 - History entries leave the list once they are a day old, without waiting for a restart.
+- **Handoff to a default model works.** Paseo needs `provider/model` to start an agent; a chain
+  entry without a model (or the picker's **Default model**) now resolves the provider's default
+  model instead of failing and falling back to a resume. Handoff titles are kept within Paseo's
+  200-character limit. Targets Paseo reports as out of quota are skipped.
+- **Returns recover.** A review turn that fails is retried after a delay, up to three times, and a
+  completed review whose archive was deferred keeps retrying the archive. A review that never
+  reports back (a reload mid-review) is treated as failed after six hours. Automatic returns stop
+  when the review is cancelled, the tries run out, or the original session was used since the
+  handoff; the card says so and **Return** still works. The record of an archived original is
+  dropped, and idle handoff records expire after two weeks.
+- Resume now and the timer can no longer send two continues to one agent. A limit stop that lands
+  while a continue is being sent is still scheduled or handed off.
+- Dismissing a handoff while its replacement is starting no longer leaves the source blocked.
+- The plugin's own prompts, background-task notices and messages from other agents are not taken
+  for something the user typed, in briefs or when deciding whether the user replied. A failed
+  state read at the stop falls back to the stop time instead of turning that check off.
+- Resets in days or weeks are read, the time zone next to the clock time is used, numeric zone names
+  such as `Etc/GMT+8` work, and an empty error message with a limit code still counts. The newest
+  notice for an account always sets its cooldown, even when it names an earlier reset.
+- Usage with no percentage counts as unknown, not spent.
+- A read error no longer moves a valid state file aside; oversized files are set aside instead of
+  overwritten; temporary files are cleaned up after a failed write.
+- Keys and tokens are redacted before a request or title is clipped, so no fragment survives.
+- Settings: overlapping saves are refused, a save conflict reloads, unsaved text survives toggles,
+  lengths are checked before saving, and **Reset** asks for a second tap. The screen shows when
+  settings are loading or unavailable, and reports a failed or refused Cancel.
 - **A handed-off task stays handed off.** After a handoff, a later turn on the stopped agent could
   fall through the "already moved" check and replace its handoff record with a pending resume. The
   original then appeared as a resumable session; clicking **Resume now** sent it the continue

@@ -19,9 +19,11 @@ import type { CatalogProvider } from "../shared/providers";
 import { checkChainRpc, providerCatalogRpc } from "../shared/rpc";
 import { MAX_HOPS_LIMIT, relaySettings, type Settings } from "../shared/settings";
 
-const HOP_OPTIONS = Array.from({ length: MAX_HOPS_LIMIT }, (_, index) => {
-  const hops = index + 1;
-  return { value: String(hops), label: hops === 1 ? "1 handoff" : `${hops} handoffs` };
+const HOP_OPTIONS = Array.from({ length: MAX_HOPS_LIMIT + 1 }, (_, hops) => {
+  return {
+    value: String(hops),
+    label: hops === 0 ? "No handoffs" : hops === 1 ? "1 handoff" : `${hops} handoffs`,
+  };
 });
 
 /** Which account row the picker is editing, and which provider step it is on. */
@@ -58,9 +60,12 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   const toast = useToast();
   const chain = useRef<SettingsInputHandle>(null);
   const note = useRef<SettingsInputHandle>(null);
+  const savingRef = useRef(false);
   const [edited, setEdited] = useState(false);
   const [rows, setRows] = useState<FallbackTarget[]>([]);
   const [chooser, setChooser] = useState<Chooser | null>(null);
+  const [chainDraft, setChainDraft] = useState<string | null>(null);
+  const [noteDraft, setNoteDraft] = useState<string | null>(null);
 
   const savedChain = settings.status === "ready" ? settings.values.fallbackChain : "";
   const switching = settings.status === "ready" && settings.values.autoSwitch;
@@ -79,16 +84,41 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     staleTime: 5 * 60_000,
   });
 
+  // Reset wipes every setting, so it takes a second tap.
+  const [confirmReset, setConfirmReset] = useState(false);
+
   // Populate the list once settings arrive, and again after a save. Unsaved edits win.
   useEffect(() => {
-    if (settings.status === "ready" && !edited) setRows(parseChain(settings.values.fallbackChain));
+    if (settings.status !== "ready" || edited) return;
+    setRows(parseChain(settings.values.fallbackChain));
+    setChainDraft(null);
+    setNoteDraft(null);
+    chain.current?.replaceText(settings.values.fallbackChain);
+    note.current?.replaceText(settings.values.handoffNote ?? "");
   }, [settings.status, revision, edited]);
 
   if (settings.status !== "ready") {
     return (
       <SettingsSection title="Quota Relay">
         <SettingsCard>
-          <Text>{settings.status === "loading" ? "Loading…" : "Settings are unavailable."}</Text>
+          <Text style={{ color: theme.colors.foreground }}>
+            {settings.status === "loading" ? "Loading…" : "Settings are unavailable."}
+          </Text>
+          {settings.status !== "loading" ? (
+            <SettingsAction
+              label="Quota Relay settings"
+              hint={settings.error}
+              actionLabel={confirmReset ? "Tap again to reset all settings" : "Reset"}
+              onPress={() => {
+                if (!confirmReset) {
+                  setConfirmReset(true);
+                  return;
+                }
+                setConfirmReset(false);
+                void settings.reset();
+              }}
+            />
+          ) : null}
         </SettingsCard>
       </SettingsSection>
     );
@@ -104,9 +134,21 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   const buttonText = { color: theme.colors.foreground, fontSize: 13 };
   const removeText = { color: theme.colors.statusDanger, fontSize: 13 };
   const save = async (patch: Partial<Settings>): Promise<boolean> => {
-    const ok = await settings.save({ ...values, ...patch }, settings.revision);
-    if (!ok) toast.show("Could not save. Reopen settings and try again.", { variant: "error" });
-    return ok;
+    if (savingRef.current) {
+      toast.show("Please wait for the previous save to finish.", { variant: "info" });
+      return false;
+    }
+    savingRef.current = true;
+    try {
+      const ok = await settings.save({ ...values, ...patch }, settings.revision);
+      if (!ok) {
+        await settings.reload().catch(() => undefined);
+        toast.show("Could not save. Reloaded the latest settings; try again.", { variant: "error" });
+      }
+      return ok;
+    } finally {
+      savingRef.current = false;
+    }
   };
 
   const providers = catalog.data?.providers ?? [];
@@ -216,16 +258,26 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   };
 
   const saveText = async () => {
-    const noteText = note.current?.getText().trim() ?? "";
+    const noteText = (note.current?.getText() ?? noteDraft ?? "").trim();
     const fallbackChain = pickerReady
       ? formatChain(rows.filter((row) => row.provider.length > 0))
-      : chain.current?.getText().trim() ?? values.fallbackChain;
+      : chain.current?.getText().trim() ?? chainDraft?.trim() ?? values.fallbackChain;
+    if (fallbackChain.length > 400) {
+      toast.show("The accounts list is too long (400 characters max).", { variant: "error" });
+      return;
+    }
+    if (noteText.length > 2000) {
+      toast.show("Extra instructions are too long (2000 characters max).", { variant: "error" });
+      return;
+    }
     const ok = await save({
       fallbackChain,
       handoffNote: noteText.length > 0 ? noteText : null,
     });
     if (ok) {
       setEdited(false);
+      setChainDraft(null);
+      setNoteDraft(null);
       toast.show("Saved", { variant: "success" });
     }
   };
@@ -318,18 +370,26 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                       : "Provider ids in order, comma separated. Add /model to pick a model. Accounts still out of quota are skipped."
                   }
                   error={edited ? null : chainWarning(check.data)}
-                  initialValue={values.fallbackChain}
+                  initialValue={chainDraft ?? values.fallbackChain}
                   placeholder="claude-work, claude-personal, codex"
-                  onChangeText={() => setEdited(true)}
+                  onChangeText={(text) => {
+                    if (!edited && text === values.fallbackChain) return;
+                    setChainDraft(text);
+                    setEdited(true);
+                  }}
                 />
               )}
               <SettingsInput
                 ref={note}
                 label="Extra instructions"
                 hint="Optional. Added to every handoff brief."
-                initialValue={values.handoffNote ?? ""}
+                initialValue={noteDraft ?? values.handoffNote ?? ""}
                 placeholder="Keep the existing API shape."
-                onChangeText={() => setEdited(true)}
+                onChangeText={(text) => {
+                  if (!edited && text === (values.handoffNote ?? "")) return;
+                  setNoteDraft(text);
+                  setEdited(true);
+                }}
               />
               <SettingsAction
                 label={edited ? "Unsaved changes" : "Accounts and instructions"}
@@ -340,7 +400,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
               <SettingsSelect
                 label="Maximum handoffs per task"
                 hint="How many times one task may move to another account."
-                value={String(Math.max(1, values.maxHops))}
+                value={String(values.maxHops)}
                 options={HOP_OPTIONS}
                 onValueChange={(value) => void save({ maxHops: Number(value) })}
               />

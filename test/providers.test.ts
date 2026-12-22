@@ -26,6 +26,7 @@ test("the catalog exposes models and marks spent providers", () => {
       { provider: "relay", label: "Relay", status: "ready", enabled: true, models: [{ id: "r1", label: "Relay One" }] },
       { provider: "stale", label: "Stale", status: "ready", enabled: true, models: [] },
       { provider: "off", label: "Off", status: "unavailable", enabled: false, models: [] },
+      { provider: "trimmed", label: "  Trimmed Name  ", status: "ready", enabled: true, models: [] },
     ],
     usage,
     now,
@@ -56,4 +57,6 @@ test("the catalog exposes models and marks spent providers", () => {
   assert.ok(off);
   assert.equal(off.available, false);
   assert.equal(off.label, "Off");
+
+  assert.equal(byProvider.get("trimmed")?.label, "Trimmed Name");
 });

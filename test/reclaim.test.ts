@@ -259,6 +259,33 @@ test("a completed review archives the replacement chain and clears the handoff",
   assert.ok((await readHistory(`${path}.history`)).some((row) => row.outcome === "reclaimed"));
 });
 
+test("a host without metadata support can still finish reclaim", async () => {
+  const path = join(dir, "reclaim-no-metadata.json");
+  await writeJobs([handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString() })], path);
+  const base = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const api: EngineApi = {
+    agents: {
+      ...base.api.agents,
+      ref: (id) => ({
+        ...base.api.agents.ref(id),
+        setMetadata: async () => {
+          throw new Error("Update the host to use metadata.");
+        },
+      }),
+    },
+  };
+  const engine = engineAt(path);
+
+  await engine.onTurnAfter(api, reviewEvent({ kind: "completed" }));
+
+  assert.deepEqual(base.archived, ["agent-b"]);
+  assert.deepEqual(await readJobs(path), []);
+  assert.ok((await readHistory(`${path}.history`)).some((row) => row.outcome === "reclaimed"));
+});
+
 test("a running replacement defers the archive instead of being interrupted", async () => {
   const path = join(dir, "reclaim-running.json");
   await writeJobs(
@@ -278,8 +305,36 @@ test("a running replacement defers the archive instead of being interrupted", as
   await engine.onTurnAfter(api, reviewEvent({ kind: "completed" }));
 
   assert.equal(archived.length, 0);
-  assert.equal((await readJobs(path)).length, 2);
+  const deferred = await readJobs(path);
+  assert.equal(deferred.length, 2);
+  assert.ok(deferred[0].reviewedAt, "the completed review is remembered for a retry");
   assert.ok(!(await readHistory(`${path}.history`)).some((row) => row.outcome === "reclaimed"));
+});
+
+test("a deferred archive is retried on a later tick once the replacement is idle", async () => {
+  const path = join(dir, "reclaim-deferred.json");
+  await writeJobs(
+    [
+      handoffJob({
+        returnedAt: new Date(Date.now() - 600_000).toISOString(),
+        reviewedAt: new Date(Date.now() - 120_000).toISOString(),
+      }),
+      handoffJob({ agentId: "agent-b", provider: "copilot/auto", handoffAgentId: "agent-c" }),
+    ],
+    path,
+  );
+  const { api, archived } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+    "agent-c": { provider: "codex", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.deepEqual(archived.sort(), ["agent-b", "agent-c"]);
+  assert.deepEqual(await readJobs(path), []);
+  assert.ok((await readHistory(`${path}.history`)).some((row) => row.outcome === "reclaimed"));
 });
 
 test("a limit on the review turn keeps the replacement and records the new reset", async () => {
@@ -302,6 +357,93 @@ test("a limit on the review turn keeps the replacement and records the new reset
   assert.equal(stored.kind, "handoff");
   assert.ok(stored.returnedAt);
   assert.ok((await readAccounts(`${path}.accounts`)).claude);
+});
+
+test("a failed review turn can be returned again, manually or after a retry delay", async () => {
+  const path = join(dir, "review-retry.json");
+  await writeJobs([handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString() })], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.onTurnAfter(api, reviewEvent({ kind: "failed", error: { message: "provider crashed" } }));
+
+  const [failed] = await readJobs(path);
+  assert.ok(failed.returnedAt, "the first return stays recorded");
+  assert.ok(failed.returnRetryAt, "a retry is scheduled");
+  assert.equal(sent.length, 0);
+
+  // A manual Return ignores the retry delay.
+  const result = await engine.returnNow(api, "agent-a");
+  assert.equal(result.ok, true);
+  assert.equal(sent.length, 1);
+  const [retried] = await readJobs(path);
+  assert.equal(retried.returnRetryAt, null);
+});
+
+test("an automatic return retries after a failed review once the retry delay passes", async () => {
+  const path = join(dir, "review-retry-auto.json");
+  await writeJobs(
+    [
+      handoffJob({
+        returnedAt: new Date(Date.now() - 1_200_000).toISOString(),
+        returnRetryAt: new Date(Date.now() - 60_000).toISOString(),
+      }),
+    ],
+    path,
+  );
+  const { api, sent } = fakeApi({
+    "agent-a": {
+      provider: "claude",
+      status: "idle",
+      lastUserMessageAt: new Date(Date.now() - 30 * 60_000).toISOString(),
+      entries: [
+        entry({
+          type: "user_message",
+          text: "Your account has quota again. While it was out, another agent (copilot/auto) continued this task in the same working directory.",
+        }),
+      ],
+    },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 1);
+  assert.equal((await readJobs(path))[0].returnRetryAt, null);
+});
+
+test("a background hand-back after a real user reply does not override the new task", async () => {
+  const path = join(dir, "return-user-then-handback.json");
+  const sentAt = new Date(Date.now() - 3 * 3_600_000).toISOString();
+  await writeJobs([handoffJob({ sentAt })], path);
+  const timed = (text: string, at: number) => ({
+    provider: "claude",
+    turnId: "turn-1",
+    timestamp: new Date(at).toISOString(),
+    item: { type: "user_message", text },
+  });
+  const { api, sent } = fakeApi({
+    "agent-a": {
+      provider: "claude",
+      status: "idle",
+      lastUserMessageAt: new Date(Date.now() - 30 * 60_000).toISOString(),
+      entries: [
+        timed("Work on the other paper instead.", Date.now() - 90 * 60_000),
+        timed("<task-notification>\nA subagent finished.\n</task-notification>", Date.now() - 30 * 60_000),
+      ],
+    },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path))[0].returnedAt, null);
 });
 
 test("return now sends the source back before the reset and refuses a second review", async () => {
@@ -590,4 +732,97 @@ test("an in-flight handoff is not backfilled as an ambiguous marker", async () =
   await engine.tick(api);
 
   assert.equal(metadata.length, 0);
+});
+
+test("a cancelled review stops automatic returns; Return by hand still works", async () => {
+  const path = join(dir, "review-cancelled.json");
+  await writeJobs([handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString() })], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.onTurnAfter(api, reviewEvent({ kind: "canceled", reason: "user stopped" }));
+
+  const [stopped] = await readJobs(path);
+  assert.equal(stopped.returnedAt, null);
+  assert.equal(stopped.returnRetryAt, null);
+  assert.ok(stopped.returnStoppedAt, "automatic returns stopped");
+
+  await engine.tick(api);
+  assert.equal(sent.length, 0, "the brief is not re-sent on its own");
+
+  assert.equal((await engine.returnNow(api, "agent-a")).ok, true);
+  assert.equal(sent.length, 1);
+  const [manual] = await readJobs(path);
+  assert.equal(manual.returnStoppedAt, null);
+  assert.equal(manual.returnAttempts, 0);
+});
+
+test("automatic returns stop after three reviews that did not complete", async () => {
+  const path = join(dir, "review-capped.json");
+  await writeJobs([handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString(), returnAttempts: 2 })], path);
+  const { api } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.onTurnAfter(api, reviewEvent({ kind: "failed", error: { message: "context too long" } }));
+
+  const [stored] = await readJobs(path);
+  assert.equal(stored.returnAttempts, 3);
+  assert.equal(stored.returnRetryAt, null);
+  assert.ok(stored.returnStoppedAt);
+});
+
+test("a review that never reports back is treated as failed after six hours", async () => {
+  const path = join(dir, "review-stalled.json");
+  await writeJobs([handoffJob({ returnedAt: new Date(Date.now() - 7 * 3_600_000).toISOString() })], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path, settings({ reclaimAfterReset: false }));
+
+  await engine.tick(api);
+
+  const [stored] = await readJobs(path);
+  assert.equal(stored.returnAttempts, 1);
+  assert.ok(stored.returnRetryAt, "the return can be tried again");
+  assert.equal(sent.length, 0);
+});
+
+test("a handoff record whose original was archived is dropped instead of polled forever", async () => {
+  const path = join(dir, "return-source-gone.json");
+  await writeJobs([handoffJob()], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", archivedAt: new Date().toISOString() },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  assert.equal((await readJobs(path)).length, 0);
+});
+
+test("an original used since the handoff stops automatic returns once, not every tick", async () => {
+  const path = join(dir, "return-source-used.json");
+  const sentAt = new Date(Date.now() - 3_600_000).toISOString();
+  await writeJobs([handoffJob({ sentAt })], path);
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle", lastUserMessageAt: new Date(Date.now() - 60_000).toISOString() },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.equal(sent.length, 0);
+  const [stored] = await readJobs(path);
+  assert.ok(stored.returnStoppedAt);
+  assert.equal(stored.kind, "handoff", "the card stays for a manual Return or Dismiss");
 });

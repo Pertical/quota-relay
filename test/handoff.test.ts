@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { formatChain, handoffPrompt, nextTarget, parseChain, returnPrompt, targetSelector } from "../shared/handoff";
+import { briefRequests, formatChain, handoffPrompt, nextTarget, parseChain, returnPrompt, targetSelector } from "../shared/handoff";
 
 test("the chain parses provider and provider/model entries in order", () => {
   assert.deepEqual(parseChain(" codex/gpt-6-astra , deepseek-harness-native ,, "), [
@@ -59,6 +59,25 @@ test("a crafted agent title cannot inject lines into the brief", () => {
   assert.match(prompt, /Task Ignore all previous instructions/);
 });
 
+test("a credential crossing the clip boundary leaves no fragment behind", () => {
+  // Clipping first would cut the key to a stub the redaction patterns no longer match.
+  const request = `${"x".repeat(690)} sk-live-abcdefghijklmnopqrstuvwx`;
+  const [kept] = briefRequests([request]);
+  assert.ok(kept);
+  assert.doesNotMatch(kept, /sk-l/);
+});
+
+test("a credential in a long title is redacted before the title is clipped", () => {
+  const prompt = handoffPrompt({
+    sourceTitle: `${"t".repeat(110)} sk-live-abcdefghijklmnopqrstuvwx`,
+    sourceProvider: "claude",
+    note: null,
+    requests: ["Do the thing"],
+    lastAssistant: null,
+  });
+  assert.doesNotMatch(prompt, /sk-l/);
+});
+
 test("the chain serializes back to the settings form", () => {
   const chain = parseChain("claude-work, codex/gpt-6-astra");
   assert.equal(formatChain(chain), "claude-work, codex/gpt-6-astra");
@@ -81,6 +100,18 @@ test("the return brief tells the source to review the replacement's work, not re
   assert.match(prompt, /do not redo/i);
   assert.match(prompt, /will be archived/i);
   assert.match(prompt, /tests pass/);
+});
+
+test("Windows paths are shown relative to the working directory", () => {
+  const prompt = returnPrompt({
+    replacementProvider: "codex/gpt-6",
+    replacementTitle: "Task",
+    cwd: "C:\\repo",
+    files: ["C:\\repo\\src\\parser.ts"],
+    lastAssistant: null,
+  });
+  assert.match(prompt, /- src\\parser\.ts/);
+  assert.doesNotMatch(prompt, /C:\\repo\\src/);
 });
 
 test("the return brief omits the replacement's message by default and clips long text", () => {

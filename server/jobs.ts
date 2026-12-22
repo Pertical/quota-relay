@@ -32,6 +32,15 @@ export const JobSchema = z.object({
    * completion is what archives the replacement chain.
    */
   returnedAt: z.string().nullable().default(null),
+  /** Earliest time an automatic return may be attempted again, after a failed or unstated reset. */
+  returnRetryAt: z.string().nullable().optional(),
+  /** When the original's review turn completed but archiving the replacement was deferred. */
+  reviewedAt: z.string().nullable().optional(),
+  /** Automatic returns that did not complete a review; capped so a broken review is not re-sent forever. */
+  returnAttempts: z.number().int().nonnegative().optional(),
+  /** When automatic returns stopped for this record (review cancelled, tries used up, or the
+   * original used since the handoff). A manual Return still works and clears it. */
+  returnStoppedAt: z.string().nullable().optional(),
 });
 
 export type Job = z.output<typeof JobSchema>;
@@ -65,7 +74,7 @@ export async function readJobs(path = storePath()): Promise<Job[]> {
   let raw: string;
   try {
     if ((await stat(path)).size > MAX_STATE_BYTES) {
-      console.error("[quota-relay] jobs file is implausibly large; starting empty");
+      await quarantine(path, "file is implausibly large");
       return [];
     }
     raw = await readFile(path, "utf8");
@@ -87,19 +96,42 @@ export async function readJobs(path = storePath()): Promise<Job[]> {
   }
 }
 
-/** Sent rows expire; pending and confirm rows never do. */
+/**
+ * How long a handoff record lives after its last activity. Longer than the 7-day reset horizon, so
+ * a weekly limit can still return; the source's durable marker keeps blocking a second handoff.
+ */
+export const HANDOFF_RETENTION_MS = 14 * 24 * 3_600_000;
+
+/** The last time a handoff record moved: created, returned, or reviewed. */
+function handoffActivity(job: Job): number {
+  const times = [job.sentAt, job.dueAt, job.returnedAt, job.reviewedAt, job.returnStoppedAt]
+    .map((value) => (value ? Date.parse(value) : Number.NaN))
+    .filter((value) => Number.isFinite(value));
+  return times.length > 0 ? Math.max(...times) : Number.NaN;
+}
+
+/** Sent resume rows expire after a day; handoff records after two weeks idle; pending rows never. */
 export function pruneJobs(jobs: Job[], now: Date = new Date()): Job[] {
   const kept = jobs.filter((job) => {
+    // A handoff record is active state: it waits for the original's reset, a review turn, or a
+    // deferred archive, and may live for days (weekly limits). Sent-row retention does not apply,
+    // but an abandoned record must not grow the file forever.
+    if (job.kind === "handoff") {
+      const at = handoffActivity(job);
+      return !Number.isFinite(at) || now.getTime() - at < HANDOFF_RETENTION_MS;
+    }
     if (job.status !== "sent") return true;
     const at = Date.parse(job.sentAt ?? job.dueAt);
     return !Number.isFinite(at) || now.getTime() - at < SENT_RETENTION_MS;
   });
   const sent = kept
-    .filter((job) => job.status === "sent")
+    .filter((job) => job.status === "sent" && job.kind !== "handoff")
     .sort((a, b) => Date.parse(b.dueAt) - Date.parse(a.dueAt))
     .slice(0, MAX_SENT_JOBS);
   const keepSent = new Set(sent.map((job) => `${job.agentId}:${job.dueAt}`));
-  return kept.filter((job) => job.status !== "sent" || keepSent.has(`${job.agentId}:${job.dueAt}`));
+  return kept.filter(
+    (job) => job.kind === "handoff" || job.status !== "sent" || keepSent.has(`${job.agentId}:${job.dueAt}`),
+  );
 }
 
 /** Atomic write, owner-only: the file names your workspaces and agents. */

@@ -15,6 +15,12 @@ export const JobViewSchema = z.object({
   status: z.enum(["pending", "sent"]),
   /** When the original session was sent back to review the replacement, or null. */
   returnedAt: z.string().nullable(),
+  /** Set when a review turn failed or was canceled and the return may be tried again. */
+  returnRetryAt: z.string().nullable().optional(),
+  /** Set when the review turn completed and the replacement archive is being retried. */
+  reviewedAt: z.string().nullable().optional(),
+  /** Set when automatic returns stopped for this handoff; a manual Return still works. */
+  returnStoppedAt: z.string().nullable().optional(),
 });
 
 export type JobView = z.infer<typeof JobViewSchema>;

@@ -56,7 +56,8 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
   Paseo's usage data, instead of following list order.
 - **Hidden helpers.** Background helper agents are left alone. Sub-agents are resumed but never
   replaced, since their parent owns the task.
-- **Remembers.** Schedules, account cooldowns and the last 24 hours of outcomes survive restarts.
+- **Remembers.** Schedules, account cooldowns, active handoff records and the last 24 hours of
+  outcomes survive restarts.
 
 ## Privacy
 

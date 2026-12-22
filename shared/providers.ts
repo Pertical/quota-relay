@@ -48,7 +48,7 @@ export function buildProviderCatalog(
     const remainingPct = usage.get(entry.provider)?.remainingPct ?? null;
     return {
       provider: entry.provider,
-      label: entry.label?.trim() ? entry.label : entry.provider,
+      label: entry.label?.trim() || entry.provider,
       available: entry.status === "ready" && entry.enabled !== false,
       remainingPct,
       spent: !hasHeadroom(usage, entry.provider, 1, now),

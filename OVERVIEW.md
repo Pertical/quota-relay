@@ -16,13 +16,16 @@ times per stop.
 A bare rate limit, such as a 429 with no reset time, is treated as a short blip: the same agent
 continues after two minutes, and the task never moves to another account.
 
-When a task moves, the stopped agent keeps a handoff record for a day and a marker in its Paseo
-metadata. A later turn on that agent cannot resume it beside the replacement or start a second
-replacement. When the stopped account has quota again, **Return to the original session after its
-reset** sends the original a review brief naming the replacement's edited files. After the
-original's review turn completes, the replacement chain is archived. Archive is a soft delete and
-waits until every replacement is idle. The **Return** action on a handed-off card does the same on
-demand.
+When a task moves, the stopped agent keeps a handoff record until it is dismissed, reclaimed, or
+left untouched for two weeks, plus a marker in its Paseo metadata. A later turn on that agent cannot resume it beside the
+replacement or start a second replacement. When the stopped account has quota again, **Return to
+the original session after its reset** sends the original a review brief naming the replacement's
+edited files. After the original's review turn completes, the replacement chain is archived.
+Archive is a soft delete and waits until every replacement is idle; a deferred archive is retried.
+A review that fails is retried up to three times. Automatic returns stop when the review is
+cancelled, when those tries run out, or when you have used the original session since the handoff;
+the record of an archived original is dropped. The **Return** action on a handed-off card does the
+same on demand and works in every case.
 
 ## Setup
 
@@ -58,8 +61,8 @@ providers with quota left, or relays that do not report usage, are offered.
 - A return brief goes back to the original agent provider. It contains the replacement's provider
   and title, the folder, and the paths of files it edited. The replacement's output is added only
   when you turn on **Include the stopped agent's last message**.
-- Schedules, account cooldowns and the last 24 hours of outcomes (agent ids, titles, providers
-  and times) are stored on the daemon, readable by your user only. When a task is handed off, the
+- Schedules, account cooldowns, handoff records (kept up to two weeks) and the last 24 hours of
+  outcomes (agent ids, titles, providers and times) are stored on the daemon, readable by your user only. When a task is handed off, the
   redacted requests from its brief are kept in the new agent's Paseo metadata, so a further
   handoff can pass them on. The stopped agent also gets a handoff marker in its Paseo metadata, so
   a later turn cannot revive it beside the replacement. Nothing is stored anywhere else.
