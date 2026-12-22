@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createEngine, type EngineApi, type WaitingJob } from "./server/engine";
 import { buildProviderCatalog } from "./shared/providers";
 import { checkChain, parseChain } from "./shared/handoff";
-import { cancelRpc, checkChainRpc, listRpc, providerCatalogRpc, resumeNowRpc } from "./shared/rpc";
+import { cancelRpc, checkChainRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc } from "./shared/rpc";
 import { parseUsage, type UsageInfo } from "./shared/usage";
 import { relaySettings, type Settings } from "./shared/settings";
 
@@ -27,6 +27,10 @@ const view = (job: WaitingJob) => ({
   dueAt: job.dueAt,
   attempts: job.attempts,
   status: job.status,
+  returnedAt: job.returnedAt,
+  returnRetryAt: job.returnRetryAt ?? null,
+  reviewedAt: job.reviewedAt ?? null,
+  returnStoppedAt: job.returnStoppedAt ?? null,
 });
 
 export default function contribute(server: PluginServerContext) {
@@ -76,13 +80,17 @@ export default function contribute(server: PluginServerContext) {
       })),
     };
   });
-  server.handle(cancelRpc, async ({ agentId }, context) => {
+  server.handle(cancelRpc, async ({ agentId, kind }, context) => {
     remember(context.paseo);
-    return { ok: await engine.cancel(agentId) };
+    return { ok: await engine.cancel(agentId, kind) };
   });
   server.handle(resumeNowRpc, async ({ agentId }, context) => {
     const paseo = remember(context.paseo);
     return engine.resumeNow(paseo, agentId);
+  });
+  server.handle(returnNowRpc, async ({ agentId }, context) => {
+    const paseo = remember(context.paseo);
+    return engine.returnNow(paseo, agentId);
   });
   server.handle(checkChainRpc, async ({ chain }, context) => {
     remember(context.paseo);
@@ -98,7 +106,12 @@ export default function contribute(server: PluginServerContext) {
     remember(context.paseo);
     let entries;
     try {
-      entries = (await context.paseo.providers.snapshot({})).entries;
+      const providers = context.paseo.providers;
+      const snapshot =
+        typeof providers.waitForReady === "function"
+          ? await providers.waitForReady({ timeoutMs: 5_000 }).catch(() => providers.snapshot({}))
+          : await providers.snapshot({});
+      entries = snapshot.entries;
     } catch (error) {
       console.error("[quota-relay] could not read provider catalog", codeOf(error));
       return { providers: [], checked: false };
@@ -116,7 +129,11 @@ export default function contribute(server: PluginServerContext) {
       console.error("[quota-relay] could not read usage; every account stays selectable", codeOf(error));
     }
 
-    return { providers: buildProviderCatalog(entries, usage, new Date()), checked: true };
+    // Lazy provider discovery can report entries whose status is still "loading". Showing those
+    // as unavailable would leave the picker with no selectable accounts, so leave them out; if
+    // every provider is still loading the client falls back to manual entry.
+    const readyEntries = (entries ?? []).filter((entry) => entry.status !== "loading");
+    return { providers: buildProviderCatalog(readyEntries, usage, new Date()), checked: true };
   });
 
   const timer = setInterval(() => {

@@ -1,5 +1,78 @@
 # Changelog
 
+## 0.3.0
+
+- **A background-task turn no longer cancels a scheduled resume.** Paseo copies a failed turn's
+  error into the timeline as `[System Error] …` without a turn id. When a background subagent
+  finished right after a limit stop, its short follow-up turn read that copy as limit text in the
+  agent's reply and replaced the scheduled resume with a confirmation, so nothing was sent at the
+  reset. That copy is no longer read as the agent's text, and such text never replaces a pending
+  resume.
+- **Confirm waits for the stated reset.** Confirming a limit seen in an agent's message used to
+  send the continue at once, even hours before the reset, which stopped again and used up a try.
+  When the message names a reset still ahead, **Confirm** now schedules the continue for it.
+- **Dropped continues are traceable.** When a scheduled continue is dropped because the agent was
+  archived, the user wrote to it, the task moved, or it ran out of tries, the reason is logged and
+  shown in history as **Cancelled** or **Gave up**.
+- History entries leave the list once they are a day old, without waiting for a restart.
+- **Handoff to a default model works.** Paseo needs `provider/model` to start an agent; a chain
+  entry without a model (or the picker's **Default model**) now resolves the provider's default
+  model instead of failing and falling back to a resume. Handoff titles are kept within Paseo's
+  200-character limit. Targets Paseo reports as out of quota are skipped.
+- **Returns recover.** A review turn that fails is retried after a delay, up to three times, and a
+  completed review whose archive was deferred keeps retrying the archive. A review that never
+  reports back (a reload mid-review) is treated as failed after six hours. Automatic returns stop
+  when the review is cancelled, the tries run out, or the original session was used since the
+  handoff; the card says so and **Return** still works. The record of an archived original is
+  dropped, and so is the record of a chain whose replacements are all archived. Idle handoff
+  records expire after two weeks. An automatic return that cannot check whether the original was
+  used waits and retries, and stops after three tries.
+- Resume now and the timer can no longer send two continues to one agent. A limit stop that lands
+  while a continue is being sent is still scheduled or handed off.
+- Dismissing a handoff while its replacement is starting no longer leaves the source blocked.
+- The plugin's own prompts, background-task notices and messages from other agents are not taken
+  for something the user typed, in briefs or when deciding whether the user replied. A failed
+  state read at the stop falls back to the stop time instead of turning that check off.
+- Resets in days or weeks are read, the time zone next to the clock time is used, numeric zone names
+  such as `Etc/GMT+8` work, and an empty error message with a limit code still counts. The newest
+  notice for an account always sets its cooldown, even when it names an earlier reset.
+- Usage with no percentage counts as unknown, not spent.
+- A state file that cannot be read is retried, and if it still fails a copy is kept before the
+  plugin starts empty, so the next save cannot erase waiting resumes. A read error no longer moves a
+  valid file aside; oversized files are set aside instead of overwritten; temporary files are cleaned
+  up after a failed write.
+- A handoff gives up on a provider's model list after five seconds instead of waiting on a hung
+  call while it holds the agent.
+- Keys and tokens are redacted before a request or title is clipped, so no fragment survives.
+- Settings: overlapping saves are refused, a save conflict reloads, unsaved text survives toggles,
+  lengths are checked before saving, and **Reset** asks for a second tap. The screen shows when
+  settings are loading or unavailable, and reports a failed or refused Cancel.
+- **A handed-off task stays handed off.** After a handoff, a later turn on the stopped agent could
+  fall through the "already moved" check and replace its handoff record with a pending resume. The
+  original then appeared as a resumable session; clicking **Resume now** sent it the continue
+  prompt, and its next limit saw no handoff record and started a second replacement. Handoff records
+  are now never replaced by a resume row, a durable `quota-relay.handedOffTo` marker on the source
+  survives a dismissed record, overlapping turn events can only start one replacement, and
+  **Resume now** refuses a source that already moved. Stale resume rows from older versions are
+  dropped on the next tick, and the screen never shows one beside its handoff record. Existing
+  handoff records get the durable marker backfilled, and a marker-only source cannot be resumed
+  from a stale row. Cancelling a scheduled resume keeps a handoff record written by another turn;
+  only **Dismiss** removes it. The handoff intent is recorded before the replacement starts, so a
+  plugin reload or crash cannot leave the source free to start a second one.
+- **Return to the original session after its reset.** A new setting sends the original session back
+  when its account has quota again. It gets a review brief naming the replacement's provider, title
+  and edited files, and the working directory, so it can keep the replacement's progress and not
+  redo it. The replacement chain is archived only after the original's review turn completes, and
+  only while every replacement is idle. Archive is a soft delete; the replacement's history and the
+  files remain.
+- **Return now.** A handed-off card has a **Return** action for doing the same without waiting for
+  the reset. It works even when the automatic return setting is off.
+- The **Include the stopped agent's last message** switch now also controls whether a return brief
+  carries the replacement's last message.
+- A tick and a **Return** click can send only one review prompt, and overlapping review
+  completions archive the chain once.
+- History records **Returned to original** and **Replacement archived**.
+
 ## 0.2.0
 
 - The waiting list shows each session's current Paseo name and project instead of a short agent

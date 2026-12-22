@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { cancelRpc, checkChainRpc, listRpc, providerCatalogRpc, resumeNowRpc } from "../shared/rpc";
+import { cancelRpc, checkChainRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc, waitingJobs, type JobView } from "../shared/rpc";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
-import { createEngine, REQUESTS_KEY, type EngineApi, type Settings, type TurnEvent } from "../server/engine";
-import { readJobs } from "../server/jobs";
+import { createEngine, HANDED_OFF_KEY, REQUESTS_KEY, type EngineApi, type Settings, type TurnEvent } from "../server/engine";
+import { readJobs, writeJobs, type Job } from "../server/jobs";
 import { checkChain, parseChain } from "../shared/handoff";
 import { isSubscriptionLimit } from "../shared/limit";
 import { DEFAULT_PROMPT } from "../shared/settings";
@@ -21,6 +21,7 @@ const settings: Settings = {
   maxHops: 2,
   handoffNote: null,
   handoffIncludeLastMessage: false,
+  reclaimAfterReset: false,
 };
 
 /** A timeline entry exactly as Paseo sends it. */
@@ -32,11 +33,15 @@ let counter = 0;
 async function run(entries: unknown[], outcome: TurnEvent["outcome"], agent: Partial<TurnEvent["agent"]> = {}) {
   const path = join(dir, `job-${counter++}.json`);
   const created: Array<{ prompt: string; metadata?: Record<string, unknown>; idempotencyKey?: string }> = [];
+  const metadata: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
   const api: EngineApi = {
     agents: {
-      ref: () => ({
+      ref: (agentId) => ({
         refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
         send: async () => {},
+        setMetadata: async (patch) => {
+          metadata.push({ agentId, patch });
+        },
         timeline: { refetch: async () => ({ entries }) },
       }),
     },
@@ -57,7 +62,7 @@ async function run(entries: unknown[], outcome: TurnEvent["outcome"], agent: Par
     turnId: "turn-1",
     outcome,
   });
-  return { created, jobs: await readJobs(path) };
+  return { created, jobs: await readJobs(path), metadata };
 }
 
 test("the brief carries the user's request from Paseo's real timeline shape", async () => {
@@ -68,6 +73,11 @@ test("the brief carries the user's request from Paseo's real timeline shape", as
 
 test("a limit reported only as an error item in the turn is detected", async () => {
   const { created } = await run([entry({ type: "error", message: "You've hit your usage limit. Try again in 3 hours." })], { kind: "completed" });
+  assert.equal(created.length, 1);
+});
+
+test("a limit error code with an empty message still schedules the stop", async () => {
+  const { created } = await run([], { kind: "failed", error: { message: "", code: "usage_limit_reached" } });
   assert.equal(created.length, 1);
 });
 
@@ -90,6 +100,21 @@ test("the plugin's own continue prompt is never quoted as the user's request", a
   );
   assert.match(created[0].prompt, /Refactor the auth module\./);
   assert.doesNotMatch(created[0].prompt, /Continue the unfinished work/);
+});
+
+test("the plugin's return brief is never quoted as the user's request", async () => {
+  const { created } = await run(
+    [
+      entry({ type: "user_message", text: "Refactor the auth module." }, "turn-0"),
+      entry({
+        type: "user_message",
+        text: "Your account has quota again. While it was out, another agent (codex) continued this task in the same working directory.",
+      }),
+    ],
+    LIMIT,
+  );
+  assert.match(created[0].prompt, /Refactor the auth module\./);
+  assert.doesNotMatch(created[0].prompt, /Your account has quota again/);
 });
 
 test("a second hop passes on the requests the first brief carried", async () => {
@@ -118,6 +143,21 @@ test("the brief names the working directory and the files edited, relative to it
   assert.match(created[0].prompt, /working in \/repo\/packages\/api/);
   assert.match(created[0].prompt, /- src\/parser\.ts/);
   assert.doesNotMatch(created[0].prompt, /README/, "files only read are not listed");
+});
+
+test("automatic task hand-backs are not copied into the brief as user requests", async () => {
+  const { created } = await run(
+    [
+      entry({ type: "user_message", text: "Fix the failing parser tests." }),
+      entry({ type: "user_message", text: "<task-notification>\nA subagent finished.\n</task-notification>" }),
+      entry({ type: "user_message", text: "<agent-message>helper result</agent-message>" }),
+      entry({ type: "user_message", text: "Another Claude session sent a message: hello" }),
+    ],
+    LIMIT,
+  );
+  assert.equal(created.length, 1);
+  assert.match(created[0].prompt, /Fix the failing parser tests\./);
+  assert.doesNotMatch(created[0].prompt, /task-notification|agent-message|Another Claude session/);
 });
 
 test("a handoff carries an idempotency key for the stop", async () => {
@@ -159,28 +199,234 @@ test("chain entries are checked against the daemon's providers", () => {
 test("every RPC name is valid for Paseo (lowercase, digits, dot, dash, underscore)", () => {
   // Paseo's SDK rejects a contract whose name contains an uppercase letter at load time, which
   // takes the whole plugin down. This is cheaper than discovering it from a failed load.
-  for (const contract of [listRpc, cancelRpc, resumeNowRpc, checkChainRpc, providerCatalogRpc]) {
+  for (const contract of [listRpc, cancelRpc, resumeNowRpc, returnNowRpc, checkChainRpc, providerCatalogRpc]) {
     assert.match(contract.name, /^[a-z][a-z0-9._-]*$/, contract.name);
   }
 });
 
-test("an agent that already handed off waits instead of starting a second replacement", async () => {
+const nowIso = () => new Date().toISOString();
+
+const handoffRow = (over: Partial<Job> = {}): Job => ({
+  agentId: "agent-1",
+  provider: "claude",
+  title: "Task",
+  kind: "handoff",
+  handoffAgentId: "agent-new",
+  dueAt: nowIso(),
+  baseline: null,
+  attempts: 1,
+  status: "sent",
+  sentAt: nowIso(),
+  returnedAt: null,
+  ...over,
+});
+
+const resumeRow = (over: Partial<Job> = {}): Job => ({
+  agentId: "agent-1",
+  provider: "claude",
+  title: "Task",
+  kind: "resume",
+  handoffAgentId: null,
+  dueAt: new Date(Date.now() - 60_000).toISOString(),
+  baseline: null,
+  attempts: 0,
+  status: "pending",
+  sentAt: null,
+  returnedAt: null,
+  ...over,
+});
+
+const idleApi = (sent: string[] = [], created?: string[]): EngineApi => ({
+  agents: {
+    ref: () => ({
+      refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+      send: async (text: string) => {
+        sent.push(text);
+      },
+      timeline: { refetch: async () => ({ entries: [] }) },
+    }),
+  },
+  workspaces: created
+    ? {
+        ref: () => ({
+          agents: {
+            create: async (options) => {
+              created.push(options.config.provider);
+              return { id: "agent-other" };
+            },
+          },
+        }),
+      }
+    : undefined,
+});
+
+test("an agent that already handed off is never resumed or replaced again", async () => {
   const path = join(dir, "twice.json");
-  const { writeJobs } = await import("../server/jobs");
-  const now = new Date().toISOString();
-  await writeJobs(
-    [{ agentId: "agent-1", provider: "claude", title: "Task", kind: "handoff", handoffAgentId: "agent-new", dueAt: now, baseline: null, attempts: 1, status: "sent", sentAt: now }],
-    path,
-  );
-  let created = 0;
+  await writeJobs([handoffRow()], path);
+  const sent: string[] = [];
+  const created: string[] = [];
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+
+  await engine.onTurnAfter(idleApi(sent, created), {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-9",
+    outcome: LIMIT,
+  });
+
+  assert.equal(created.length, 0, "no second replacement");
+  assert.equal(sent.length, 0, "the source is not continued either");
+  const stored = await readJobs(path);
+  assert.equal(stored.length, 1, "the handoff record stays the only row");
+  assert.equal(stored[0].kind, "handoff");
+  assert.equal(stored[0].handoffAgentId, "agent-new");
+  assert.equal(stored[0].status, "sent");
+});
+
+test("a later inferred limit after a handoff leaves the handoff record alone", async () => {
+  const path = join(dir, "inferred-after-handoff.json");
+  await writeJobs([handoffRow()], path);
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
   const api: EngineApi = {
-    agents: { ref: () => ({ refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }), send: async () => {}, timeline: { refetch: async () => ({ entries: [] }) } }) },
-    workspaces: { ref: () => ({ agents: { create: async () => { created += 1; return { id: "agent-other" }; } } }) },
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: {
+          refetch: async () => ({
+            entries: [entry({ type: "assistant_message", text: "You've hit your usage limit. Try again in 3 hours." })],
+          }),
+        },
+      }),
+    },
+  };
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-10",
+    outcome: { kind: "completed" },
+  });
+
+  const stored = await readJobs(path);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].kind, "handoff");
+  assert.equal(stored[0].handoffAgentId, "agent-new");
+});
+
+test("a handoff writes a durable marker on the source", async () => {
+  const { created, metadata } = await run([], LIMIT);
+  assert.equal(created.length, 1);
+  assert.deepEqual(metadata, [{ agentId: "agent-1", patch: { [HANDED_OFF_KEY]: "agent-new" } }]);
+});
+
+test("a source marked as handed off stays ignored after its record is dismissed", async () => {
+  const { created, jobs, metadata } = await run([], LIMIT, { metadata: { [HANDED_OFF_KEY]: "agent-old" } });
+  assert.equal(created.length, 0);
+  assert.equal(jobs.length, 0);
+  assert.equal(metadata.length, 0);
+});
+
+test("resume now refuses to message a source that already handed off", async () => {
+  const path = join(dir, "manual-after-handoff.json");
+  await writeJobs([handoffRow(), resumeRow()], path);
+  const sent: string[] = [];
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+
+  const result = await engine.resumeNow(idleApi(sent), "agent-1");
+
+  assert.equal(result.ok, false);
+  assert.match(result.error ?? "", /handed off/i);
+  assert.equal(sent.length, 0);
+  const stored = await readJobs(path);
+  assert.equal(stored.length, 1, "the stale resume row is dropped");
+  assert.equal(stored[0].kind, "handoff");
+});
+
+test("a tick never resumes a source whose task already moved", async () => {
+  const path = join(dir, "tick-after-handoff.json");
+  await writeJobs([handoffRow(), resumeRow()], path);
+  const sent: string[] = [];
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+
+  await engine.tick(idleApi(sent));
+
+  assert.equal(sent.length, 0);
+  const stored = await readJobs(path);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].kind, "handoff");
+});
+
+test("overlapping turn events start only one replacement", async () => {
+  const path = join(dir, "overlap.json");
+  let creates = 0;
+  let entered!: () => void;
+  const atCreate = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Keep going" })] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            creates += 1;
+            entered();
+            await gate;
+            return { id: "agent-new" };
+          },
+        },
+      }),
+    },
   };
   const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
-  await engine.onTurnAfter(api, { agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} }, turnId: "turn-9", outcome: LIMIT });
-  assert.equal(created, 0);
-  assert.equal((await readJobs(path)).find((job) => job.agentId === "agent-1")?.kind, "resume");
+  const event = (turnId: string): TurnEvent => ({
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId,
+    outcome: LIMIT,
+  });
+
+  const first = engine.onTurnAfter(api, event("turn-1"));
+  await atCreate;
+  const second = engine.onTurnAfter(api, event("turn-2"));
+  // Give the second event time to reach the in-flight guard.
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(creates, 1, "the second event must not start another agent");
+  release();
+  await Promise.all([first, second]);
+
+  const stored = await readJobs(path);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].kind, "handoff");
+});
+
+test("a handoff record hides a stale resume row from the waiting list", () => {
+  const base = {
+    provider: "claude",
+    title: "Task",
+    projectName: null,
+    handoffAgentId: null,
+    dueAt: nowIso(),
+    attempts: 0,
+    returnedAt: null,
+  };
+  const jobs: JobView[] = [
+    { ...base, agentId: "a", kind: "handoff", handoffAgentId: "agent-new", status: "sent" },
+    { ...base, agentId: "a", kind: "resume", status: "pending" },
+    { ...base, agentId: "b", kind: "resume", status: "pending" },
+  ];
+  assert.deepEqual(
+    waitingJobs(jobs).map((job) => job.agentId),
+    ["b"],
+  );
 });
 
 test("without a stated reset, another account's cooldown does not time this resume", async () => {
@@ -199,4 +445,179 @@ test("without a stated reset, another account's cooldown does not time this resu
   });
   const wait = Date.parse((await readJobs(path))[0].dueAt) - before;
   assert.ok(wait < 20 * 60_000, `waited ${Math.round(wait / 60_000)} minutes, expected the 15-minute fallback`);
+});
+
+test("the handoff record is written before the replacement is created", async () => {
+  const path = join(dir, "intent.json");
+  let entered!: () => void;
+  const atCreate = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        setMetadata: async () => {},
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Keep going" })] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            entered();
+            await gate;
+            return { id: "agent-new" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+  const running = engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-intent",
+    outcome: LIMIT,
+  });
+
+  await atCreate;
+  const [pending] = await readJobs(path);
+  assert.equal(pending.kind, "handoff");
+  assert.equal(pending.status, "pending");
+  assert.equal(pending.handoffAgentId, null);
+
+  release();
+  await running;
+  const [stored] = await readJobs(path);
+  assert.equal(stored.status, "sent");
+  assert.equal(stored.handoffAgentId, "agent-new");
+});
+
+test("a failed replacement creation clears the intent and schedules a resume", async () => {
+  const path = join(dir, "intent-failed.json");
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        setMetadata: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            throw new Error("no provider");
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-failed",
+    outcome: LIMIT,
+  });
+
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+  assert.equal(stored.status, "pending");
+});
+
+test("a later limit during an in-flight handoff starts nothing else", async () => {
+  const path = join(dir, "intent-guard.json");
+  await writeJobs([handoffRow({ status: "pending", handoffAgentId: null, sentAt: null, attempts: 0 })], path);
+  let created = 0;
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            created += 1;
+            return { id: "agent-other" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-later",
+    outcome: LIMIT,
+  });
+
+  assert.equal(created, 0);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "handoff");
+  assert.equal(stored.status, "pending");
+});
+
+test("dismissing an in-flight handoff does not leave a durable marker with no record", async () => {
+  const path = join(dir, "dismiss-in-flight.json");
+  let entered!: () => void;
+  const atCreate = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const metadata: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
+  const api: EngineApi = {
+    agents: {
+      ref: (agentId) => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        setMetadata: async (patch) => {
+          metadata.push({ agentId, patch });
+        },
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Keep going" })] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            entered();
+            await gate;
+            return { id: "agent-new" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(
+    async () => ({ ...settings, fallbackChain: "codex/gpt-6-astra" }),
+    { jobs: path, accounts: `${path}.a`, history: `${path}.h` },
+  );
+  const running = engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-in-flight",
+    outcome: LIMIT,
+  });
+
+  await atCreate;
+  assert.equal(await engine.cancel("agent-1", "handoff"), true);
+  release();
+  await running;
+
+  assert.deepEqual(await readJobs(path), []);
+  assert.deepEqual(metadata, []);
 });

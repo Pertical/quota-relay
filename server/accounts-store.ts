@@ -1,9 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, stat, writeFile } from "node:fs/promises";
+import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import type { Accounts } from "../shared/accounts";
-import { quarantine, storePath } from "./jobs";
+import { quarantine, readStateText, storePath } from "./jobs";
 
 const FileSchema = z.object({
   version: z.literal(1),
@@ -19,11 +19,12 @@ export function accountsPath(): string {
 
 /** Account cooldowns outlive a plugin restart: a 5-hour window is longer than a reload. */
 export async function readAccounts(path = accountsPath()): Promise<Accounts> {
+  const raw = await readStateText(path, "accounts");
+  if (raw === null) return {};
   try {
-    if ((await stat(path)).size > 1_000_000) return {};
-    return FileSchema.parse(JSON.parse(await readFile(path, "utf8"))).accounts as Accounts;
+    return FileSchema.parse(JSON.parse(raw)).accounts as Accounts;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") await quarantine(path, error);
+    await quarantine(path, error);
     return {};
   }
 }
@@ -31,6 +32,11 @@ export async function readAccounts(path = accountsPath()): Promise<Accounts> {
 export async function writeAccounts(accounts: Accounts, path = accountsPath()): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: 0o700 });
   const temp = `${path}.${randomUUID()}.tmp`;
-  await writeFile(temp, JSON.stringify({ version: 1, accounts }, null, 2), { encoding: "utf8", mode: 0o600 });
-  await rename(temp, path);
+  try {
+    await writeFile(temp, JSON.stringify({ version: 1, accounts }, null, 2), { encoding: "utf8", mode: 0o600 });
+    await rename(temp, path);
+  } catch (error) {
+    await rm(temp, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }

@@ -32,6 +32,8 @@ export function recordAccount(
   now: Date,
 ): Accounts {
   if (!resetAt) return accounts;
+  // The latest notice is the provider's current word for the account, even when it names an
+  // earlier reset than a record already kept: that record may be stale, mis-read or model-scoped.
   return {
     ...accounts,
     [provider]: { resetAt: resetAt.toISOString(), scope, updatedAt: now.toISOString() },

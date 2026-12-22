@@ -46,6 +46,30 @@ test("a malformed payload is ignored rather than trusted", () => {
   assert.equal(parseUsage({ providers: "nope" }).size, 0);
 });
 
+test("a summary window without a percentage falls back to a window that reports one", () => {
+  const usage = parseUsage({
+    providers: [
+      {
+        providerId: "relay",
+        status: "available",
+        windows: [
+          { id: "summary", label: "Summary", summary: true },
+          { id: "5h", label: "5-hour", remainingPct: 65 },
+        ],
+      },
+    ],
+  });
+  assert.equal(usage.get("relay")?.remainingPct, 65);
+});
+
+test("a window with no percentage is unknown usage, not zero taken", () => {
+  const usage = parseUsage({
+    providers: [{ providerId: "relay", status: "available", windows: [{ id: "summary", label: "Summary", summary: true }] }],
+  });
+  assert.equal(usage.get("relay")?.remainingPct, null);
+  assert.equal(hasHeadroom(usage, "relay", 1, new Date()), true);
+});
+
 test("a spent window blocks selection until its reset passes", () => {
   const now = new Date("2026-11-25T03:00:00.000Z");
   const usage = new Map([

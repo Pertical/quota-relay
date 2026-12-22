@@ -45,6 +45,8 @@ const UNITS: Record<string, number> = {
   second: 1_000, seconds: 1_000, sec: 1_000, secs: 1_000, s: 1_000,
   minute: 60_000, minutes: 60_000, min: 60_000, mins: 60_000,
   hour: 3_600_000, hours: 3_600_000, hr: 3_600_000, hrs: 3_600_000, h: 3_600_000,
+  day: 86_400_000, days: 86_400_000, d: 86_400_000,
+  week: 604_800_000, weeks: 604_800_000, w: 604_800_000,
 };
 
 export function isLimitNotice(text: string): boolean {
@@ -111,12 +113,17 @@ function positive(date: Date | null, now: Date): Date | null {
   return date.getTime() > now.getTime() ? date : null;
 }
 
-/** `2 hours 10 minutes`, `90 minutes`, `45s`. */
+/** `2 hours 10 minutes`, `3 days`, `90 minutes`, `45s`. */
 function relative(text: string, now: Date): Date | null {
-  const match = /(?:in|after)\s+((?:\d+(?:\.\d+)?\s*(?:hours?|hrs?|h|minutes?|mins?|seconds?|secs?|s)\b[,\s]*)+)/i.exec(text);
+  const match =
+    /(?:in|after)\s+((?:\d+(?:\.\d+)?\s*(?:weeks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|seconds?|secs?|s)\b[,\s]*)+)/i.exec(
+      text,
+    );
   if (!match) return null;
   let ms = 0;
-  for (const part of match[1].matchAll(/(\d+(?:\.\d+)?)\s*(hours?|hrs?|h|minutes?|mins?|seconds?|secs?|s)\b/gi)) {
+  for (const part of match[1].matchAll(
+    /(\d+(?:\.\d+)?)\s*(weeks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|seconds?|secs?|s)\b/gi,
+  )) {
     const unit = UNITS[part[2].toLowerCase()];
     if (unit) ms += Number(part[1]) * unit;
   }
@@ -138,17 +145,18 @@ function absolute(text: string, now: Date): Date | null {
 }
 
 /** The IANA zone a notice names, as in `resets 3pm (Asia/Tokyo)`. */
-export function statedZone(text: string): string | null {
-  const match = /\(([A-Za-z][A-Za-z_+-]*(?:\/[A-Za-z][A-Za-z_+-]*)*)\)/.exec(text);
-  if (!match) return null;
-  const zone = match[1];
-  if (!/^[A-Za-z]/.test(zone)) return null;
-  try {
-    new Intl.DateTimeFormat("en-US", { timeZone: zone });
-    return zone;
-  } catch {
-    return null;
+export function statedZone(text: string, after = 0): string | null {
+  const valid: Array<{ zone: string; index: number }> = [];
+  for (const match of text.matchAll(/\(([A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z][A-Za-z0-9_+-]*)*)\)/g)) {
+    const zone = match[1];
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: zone });
+      valid.push({ zone, index: match.index ?? 0 });
+    } catch {
+      // Not an IANA zone; a later parenthetical may still name one.
+    }
   }
+  return (valid.find((entry) => entry.index >= after) ?? valid[0])?.zone ?? null;
 }
 
 function offsetMs(zone: string, instant: Date): number {
@@ -200,7 +208,7 @@ function clock(text: string, now: Date): Date | null {
   if (meridiem === "am" && hour === 12) hour = 0;
   if (hour > 23 || minute > 59) return null;
 
-  const zone = statedZone(text);
+  const zone = statedZone(text, (match.index ?? 0) + match[0].length);
   if (zone) {
     try {
       return zonedInstant(zone, hour, minute, now);
@@ -216,9 +224,13 @@ function clock(text: string, now: Date): Date | null {
 
 /** The instant a notice states, or null when it states none this parser understands. */
 export function parseResetAt(text: string, now: Date = new Date()): Date | null {
-  const parsed = positive(absolute(text, now), now) ?? positive(relative(text, now), now) ?? positive(clock(text, now), now);
-  if (!parsed) return null;
-  // A reset months or years away would park the account forever; treat it as no reset.
-  if (parsed.getTime() - now.getTime() > MAX_RESET_HORIZON_MS) return null;
-  return parsed;
+  for (const parse of [absolute, relative, clock]) {
+    const parsed = positive(parse(text, now), now);
+    if (!parsed) continue;
+    // A reset months or years away would park the account forever; try the other formats so a
+    // stray epoch or id cannot hide a later clock or relative reset.
+    if (parsed.getTime() - now.getTime() > MAX_RESET_HORIZON_MS) continue;
+    return parsed;
+  }
+  return null;
 }

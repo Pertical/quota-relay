@@ -13,9 +13,32 @@ export const JobViewSchema = z.object({
   dueAt: z.string(),
   attempts: z.number().int().nonnegative(),
   status: z.enum(["pending", "sent"]),
+  /** When the original session was sent back to review the replacement, or null. */
+  returnedAt: z.string().nullable(),
+  /** Set when a review turn failed or was canceled and the return may be tried again. */
+  returnRetryAt: z.string().nullable().optional(),
+  /** Set when the review turn completed and the replacement archive is being retried. */
+  reviewedAt: z.string().nullable().optional(),
+  /** Set when automatic returns stopped for this handoff; a manual Return still works. */
+  returnStoppedAt: z.string().nullable().optional(),
 });
 
 export type JobView = z.infer<typeof JobViewSchema>;
+
+/**
+ * Rows that still need the user or the scheduler. A handoff record supersedes any stale resume row
+ * for the same source: the task already moved, so offering "Resume now" would run the old agent
+ * beside the replacement.
+ */
+export function waitingJobs(jobs: readonly JobView[]): JobView[] {
+  const moved = new Set(jobs.filter((job) => job.kind === "handoff").map((job) => job.agentId));
+  return jobs.filter(
+    (job) =>
+      job.status === "pending" &&
+      (job.kind === "resume" || job.kind === "confirm") &&
+      !moved.has(job.agentId),
+  );
+}
 
 export const AccountViewSchema = z.object({
   provider: z.string(),
@@ -29,7 +52,7 @@ export const HistoryViewSchema = z.object({
   agentId: z.string(),
   title: z.string().nullable(),
   provider: z.string(),
-  outcome: z.enum(["resumed", "handed-off", "gave-up", "cancelled"]),
+  outcome: z.enum(["resumed", "handed-off", "returned", "reclaimed", "gave-up", "cancelled"]),
   detail: z.string().nullable(),
 });
 
@@ -45,12 +68,23 @@ export const listRpc = defineRpc({
 
 export const cancelRpc = defineRpc({
   name: "relay.cancel",
-  input: z.object({ agentId: z.string() }),
+  input: z.object({
+    agentId: z.string(),
+    /** `handoff` dismisses the handoff record; resume/confirm remove only that scheduled row. */
+    kind: z.enum(["resume", "handoff", "confirm"]).optional(),
+  }),
   output: z.object({ ok: z.boolean() }),
 });
 
 export const resumeNowRpc = defineRpc({
   name: "relay.resume-now",
+  input: z.object({ agentId: z.string() }),
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/** Sends the original session back to review the replacement before its reset has arrived. */
+export const returnNowRpc = defineRpc({
+  name: "relay.return-now",
   input: z.object({ agentId: z.string() }),
   output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
 });

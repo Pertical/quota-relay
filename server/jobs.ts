@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
@@ -27,6 +27,20 @@ export const JobSchema = z.object({
   attempts: z.number().int().nonnegative().default(0),
   status: z.enum(["pending", "sent"]).default("pending"),
   sentAt: z.string().nullable().default(null),
+  /**
+   * When the original session was sent back to review the replacement, or null. The review turn's
+   * completion is what archives the replacement chain.
+   */
+  returnedAt: z.string().nullable().default(null),
+  /** Earliest time an automatic return may be attempted again, after a failed or unstated reset. */
+  returnRetryAt: z.string().nullable().optional(),
+  /** When the original's review turn completed but archiving the replacement was deferred. */
+  reviewedAt: z.string().nullable().optional(),
+  /** Automatic returns that did not complete a review; capped so a broken review is not re-sent forever. */
+  returnAttempts: z.number().int().nonnegative().optional(),
+  /** When automatic returns stopped for this record (review cancelled, tries used up, or the
+   * original used since the handoff). A manual Return still works and clears it. */
+  returnStoppedAt: z.string().nullable().optional(),
 });
 
 export type Job = z.output<typeof JobSchema>;
@@ -55,21 +69,47 @@ export async function quarantine(path: string, reason: unknown): Promise<void> {
   }
 }
 
+/** Attempts at reading a state file before giving up on it, and the pause between them. */
+const READ_ATTEMPTS = 3;
+const READ_RETRY_MS = 200;
+
+/**
+ * The text of a state file, or null when there is nothing usable to read. A missing file is
+ * normal. A file that cannot be read (too many open files, a permission change) is retried
+ * briefly; if it still fails, a copy is kept before the caller starts empty, because the next save
+ * would otherwise overwrite rows that were only unreadable for a moment.
+ */
+export async function readStateText(path: string, label: string): Promise<string | null> {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      if ((await stat(path)).size > MAX_STATE_BYTES) {
+        await quarantine(path, "file is implausibly large");
+        return null;
+      }
+      return await readFile(path, "utf8");
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT") return null;
+      if (attempt < READ_ATTEMPTS) {
+        await new Promise((resolve) => setTimeout(resolve, READ_RETRY_MS));
+        continue;
+      }
+      const copy = `${path}.unreadable-${Date.now()}`;
+      try {
+        await copyFile(path, copy);
+        console.error(`[quota-relay] could not read ${label} (${code ?? "error"}); kept a copy at ${copy}`);
+      } catch {
+        console.error(`[quota-relay] could not read ${label} (${code ?? "error"}), nor copy it aside`);
+      }
+      return null;
+    }
+  }
+}
+
 /** Reads the jobs that still validate; one damaged row does not hide the rest. */
 export async function readJobs(path = storePath()): Promise<Job[]> {
-  let raw: string;
-  try {
-    if ((await stat(path)).size > MAX_STATE_BYTES) {
-      console.error("[quota-relay] jobs file is implausibly large; starting empty");
-      return [];
-    }
-    raw = await readFile(path, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      console.error("[quota-relay] could not read jobs", (error as { code?: string }).code ?? "error");
-    }
-    return [];
-  }
+  const raw = await readStateText(path, "jobs");
+  if (raw === null) return [];
   try {
     const file = FileSchema.parse(JSON.parse(raw));
     return file.jobs.flatMap((entry) => {
@@ -82,19 +122,42 @@ export async function readJobs(path = storePath()): Promise<Job[]> {
   }
 }
 
-/** Sent rows expire; pending and confirm rows never do. */
+/**
+ * How long a handoff record lives after its last activity. Longer than the 7-day reset horizon, so
+ * a weekly limit can still return; the source's durable marker keeps blocking a second handoff.
+ */
+export const HANDOFF_RETENTION_MS = 14 * 24 * 3_600_000;
+
+/** The last time a handoff record moved: created, returned, or reviewed. */
+function handoffActivity(job: Job): number {
+  const times = [job.sentAt, job.dueAt, job.returnedAt, job.reviewedAt, job.returnStoppedAt]
+    .map((value) => (value ? Date.parse(value) : Number.NaN))
+    .filter((value) => Number.isFinite(value));
+  return times.length > 0 ? Math.max(...times) : Number.NaN;
+}
+
+/** Sent resume rows expire after a day; handoff records after two weeks idle; pending rows never. */
 export function pruneJobs(jobs: Job[], now: Date = new Date()): Job[] {
   const kept = jobs.filter((job) => {
+    // A handoff record is active state: it waits for the original's reset, a review turn, or a
+    // deferred archive, and may live for days (weekly limits). Sent-row retention does not apply,
+    // but an abandoned record must not grow the file forever.
+    if (job.kind === "handoff") {
+      const at = handoffActivity(job);
+      return !Number.isFinite(at) || now.getTime() - at < HANDOFF_RETENTION_MS;
+    }
     if (job.status !== "sent") return true;
     const at = Date.parse(job.sentAt ?? job.dueAt);
     return !Number.isFinite(at) || now.getTime() - at < SENT_RETENTION_MS;
   });
   const sent = kept
-    .filter((job) => job.status === "sent")
+    .filter((job) => job.status === "sent" && job.kind !== "handoff")
     .sort((a, b) => Date.parse(b.dueAt) - Date.parse(a.dueAt))
     .slice(0, MAX_SENT_JOBS);
   const keepSent = new Set(sent.map((job) => `${job.agentId}:${job.dueAt}`));
-  return kept.filter((job) => job.status !== "sent" || keepSent.has(`${job.agentId}:${job.dueAt}`));
+  return kept.filter(
+    (job) => job.kind === "handoff" || job.status !== "sent" || keepSent.has(`${job.agentId}:${job.dueAt}`),
+  );
 }
 
 /** Atomic write, owner-only: the file names your workspaces and agents. */

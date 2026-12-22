@@ -126,8 +126,12 @@ export interface HandoffInput {
 /** A path under `cwd` is shown relative to it: shorter, and it names no home directory. */
 function relativeTo(path: string, cwd: string | null | undefined): string {
   if (!cwd) return path;
-  const base = cwd.endsWith("/") ? cwd : `${cwd}/`;
-  return path.startsWith(base) ? path.slice(base.length) : path;
+  const trailing = /[\\/]$/.test(cwd);
+  for (const separator of ["/", "\\"]) {
+    const base = trailing ? cwd : `${cwd}${separator}`;
+    if (path.startsWith(base)) return path.slice(base.length);
+  }
+  return path;
 }
 
 /**
@@ -137,13 +141,15 @@ function relativeTo(path: string, cwd: string | null | undefined): string {
  */
 /** Every handoff brief starts with this, so a later hop can tell a brief from a user request. */
 export const HANDOFF_LEAD = "You are continuing work started by another agent";
+/** Every return brief starts with this, so a later brief can tell it from a user request. */
+export const RETURN_LEAD = "Your account has quota again. While it was out, another agent";
 
 /** The newest few requests, redacted and bounded in both length and count, oldest first. */
 export function briefRequests(requests: string[]): string[] {
   let budget = MAX_TOTAL_REQUEST_CHARS;
   const kept: string[] = [];
   for (const text of requests.slice(-MAX_REQUESTS).reverse()) {
-    const cleaned = redact(clip(text, MAX_REQUEST_CHARS));
+    const cleaned = clip(redact(text), MAX_REQUEST_CHARS);
     if (!cleaned || cleaned.length > budget) continue;
     budget -= cleaned.length;
     kept.unshift(cleaned);
@@ -154,7 +160,7 @@ export function briefRequests(requests: string[]): string[] {
 export function handoffPrompt(input: HandoffInput): string {
   const lines: string[] = [];
   lines.push(
-    `${HANDOFF_LEAD} (${inline(input.sourceTitle ?? "untitled", 120)}) on ${input.sourceProvider}, ` +
+    `${HANDOFF_LEAD} (${inline(redact(input.sourceTitle ?? "untitled"), 120)}) on ${input.sourceProvider}, ` +
       "which stopped because that account hit its usage limit.",
   );
   lines.push(
@@ -180,12 +186,14 @@ export function handoffPrompt(input: HandoffInput): string {
   }
 
   if (input.lastAssistant) {
-    const last = redact(clip(input.lastAssistant, MAX_ASSISTANT_CHARS));
+    const last = clip(redact(input.lastAssistant), MAX_ASSISTANT_CHARS);
     if (last) lines.push(`Where it stopped, its last message was:\n${last}`);
   }
 
   if (input.note?.trim()) {
-    lines.push(`Additional instructions from the user for this continuation:\n${clip(input.note.trim(), MAX_NOTE_CHARS)}`);
+    lines.push(
+      `Additional instructions from the user for this continuation:\n${clip(redact(input.note.trim()), MAX_NOTE_CHARS)}`,
+    );
   }
 
   lines.push("Continue that task from its current state. Ask if the request is ambiguous.");
@@ -193,3 +201,49 @@ export function handoffPrompt(input: HandoffInput): string {
 }
 
 export const chainSchema = z.string().max(400).default("");
+
+export interface ReturnInput {
+  /** The replacement that did the work while the source was out. */
+  replacementProvider: string | null;
+  replacementTitle: string | null;
+  /** The replacement's working directory, so its edited paths can be shown relative to it. */
+  cwd?: string | null;
+  /** Files the replacement edited, so the source looks there first. */
+  files: string[];
+  /** The replacement's last message, only when the user opted in. */
+  lastAssistant: string | null;
+}
+
+/**
+ * The prompt that sends the original session back to its task after its account has quota again.
+ * The source cannot see the replacement's conversation, so it reviews the working tree and the
+ * files the replacement edited. It is told not to redo that work and that the replacement will be
+ * archived after this turn.
+ */
+export function returnPrompt(input: ReturnInput): string {
+  const lines: string[] = [];
+  const who = `${inline(redact(input.replacementTitle ?? "untitled"), 120)} on ${input.replacementProvider ?? "another account"}`;
+  lines.push(
+    `${RETURN_LEAD} (${who}) continued this task in the same ` +
+      "working directory. Its edits are already in the files; do not redo work that is already done.",
+  );
+  lines.push(
+    "Review the current state first: git status, git diff, and the files it edited. Keep the work that is " +
+      "correct and fit it into the task.",
+  );
+  if (input.cwd) lines.push(`The task is in ${inline(input.cwd, 300)}; continue from that directory.`);
+
+  const files = input.files.map((path) => inline(relativeTo(path, input.cwd), 200)).filter(Boolean);
+  if (files.length > 0) lines.push(`Files it edited:\n${files.map((path) => `- ${path}`).join("\n")}`);
+
+  if (input.lastAssistant) {
+    const last = clip(redact(input.lastAssistant), MAX_ASSISTANT_CHARS);
+    if (last) lines.push(`Where it stopped, its last message was:\n${last}`);
+  }
+
+  lines.push(
+    "Finish anything still missing, and report what you kept or changed. The replacement will be archived " +
+      "after this turn.",
+  );
+  return lines.join("\n\n");
+}

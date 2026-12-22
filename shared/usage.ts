@@ -34,9 +34,14 @@ export function parseUsage(payload: unknown): Map<string, UsageInfo> {
     // The summary window is the one the usage panel pins; otherwise take the healthiest window.
     const summary = windows.find((window) => window.summary === true) ?? null;
     const withPct = windows.filter((window) => num(window.remainingPct) !== null || num(window.usedPct) !== null);
-    const best = summary ?? withPct.sort((a, b) => remainingOf(b) - remainingOf(a))[0] ?? null;
+    const best =
+      (summary && remainingOf(summary) >= 0 ? summary : null) ??
+      withPct.sort((a, b) => remainingOf(b) - remainingOf(a))[0] ??
+      summary ??
+      null;
 
-    const remaining = best ? remainingOf(best) : null;
+    const remainingValue = best ? remainingOf(best) : -1;
+    const remaining = remainingValue >= 0 ? remainingValue : null;
     const resetsAt = typeof best?.resetsAt === "string" ? best.resetsAt : null;
     usage.set(id, { remainingPct: remaining, resetsAt });
   }

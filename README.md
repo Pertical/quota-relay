@@ -2,7 +2,8 @@
 
 A [Paseo](https://paseo.sh) plugin that keeps work moving when a subscription runs out. When an
 agent stops at a usage limit, Quota Relay continues the same agent after the reset. If you have
-another account with quota left, it can move the task there straight away instead.
+another account with quota left, it can move the task there straight away instead; when the
+original account comes back, it can return the original session to review that work.
 
 It reads no credentials, makes no network calls and runs no processes. It reads the agent
 timeline Paseo already has, waits, and asks Paseo to send a message.
@@ -27,6 +28,11 @@ chosen from Paseo's providers and models. Only providers with quota left, or rel
 report usage, are offered. Paseo reports usage per provider, so an account with room keeps all of
 its models selectable.
 
+When a task has moved, its card under **Handed off** has **Return**, **Open** and **Dismiss**.
+**Return** asks the original session to review the replacement's work. Turn on **Return to the
+original session after its reset** to do that automatically when the original account has quota
+again; the replacement is archived after the original's review turn completes.
+
 If Paseo's provider list can't be read, the same field accepts the text form: provider ids in
 order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
 
@@ -40,11 +46,18 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
 - **Switch accounts.** A new agent starts in the same workspace on the next account that is not
   out of quota. It gets a short brief: your recent requests, the folder the stopped agent was
   working in, and the files it edited (paths only). It is told to inspect the working tree first.
+- **Return after reset.** When the stopped account has quota again, the original session can be
+  sent back to review what the replacement changed: `git status`, `git diff`, and the replacement's
+  edited files. It is told to keep the work that is correct and not redo it. The replacement chain
+  is archived only after the original's review turn completes, and only while every replacement is
+  idle; archive is a soft delete, so the history stays. Off by default; the **Return** action on a
+  handed-off card does the same on demand.
 - **Most quota first.** Optionally, pick the eligible account with the most quota left, from
   Paseo's usage data, instead of following list order.
 - **Hidden helpers.** Background helper agents are left alone. Sub-agents are resumed but never
   replaced, since their parent owns the task.
-- **Remembers.** Schedules, account cooldowns and the last 24 hours of outcomes survive restarts.
+- **Remembers.** Schedules, account cooldowns, active handoff records and the last 24 hours of
+  outcomes survive restarts.
 
 ## Privacy
 
@@ -52,6 +65,9 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
   shapes redacted), the working directory, the edited file paths, and any extra instructions you
   set. The stopped agent's output is not copied unless you turn on **Include the stopped agent's
   last message**, because the new agent may be a different vendor.
+- **What a return sends to the original account:** that the task moved, the replacement's provider
+  and title, the working directory, and the paths of files it edited. The replacement's output is
+  added only with the same **Include the stopped agent's last message** switch.
 - **What is stored:** agent ids, titles, provider ids and times, in
   `plugin-data/quota-relay/` under the Paseo home. The folder is owner-only and writes are atomic.
   The plugin's own files hold no conversation text. The redacted requests from a handoff brief
@@ -59,6 +75,29 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
   on.
 - **Only reported stops act on their own.** A limit-looking sentence in the agent's own text only
   shows a **Confirm** row. Quoted docs or tool output can't send a prompt.
+- **One handoff per stopped agent.** Once a task moves, a later turn on the stopped agent is left
+  alone. It cannot be resumed beside the replacement, and its next limit cannot start a second
+  replacement. A manual **Return** is the exception: it asks the original to review the work.
+
+## Other hosts
+
+Quota Relay runs inside each Paseo daemon, so install it on every daemon whose agents you want
+covered. A headless Linux daemon works the same way:
+
+```bash
+paseo --host ssh://user@build-box plugin install github:Pertical/quota-relay
+```
+
+The daemon runs the hooks and the timer; the app is only the screen. After a daemon restart, a
+pending resume waits for the next agent turn or app connection that gives the plugin its SDK
+handle (see Limits). When the plugin is installed on several hosts, Paseo shows one Quota Relay
+screen with a host picker; each host keeps its own settings, schedule and account cooldowns, and
+the screen shows the selected host rather than a merged list. Any paired device can open that
+screen and switch hosts.
+
+A single merged fleet view is not implemented. It would need a controller mode that polls the
+other hosts through Paseo's hosts API: plugin turn hooks do not cross hosts, so remote detection
+would be poll-based and less precise than the per-daemon hook.
 
 ## Limits
 
@@ -68,6 +107,10 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
   transcript, so it may repeat some work.
 - The new agent starts in the workspace root and is told which folder to continue in.
 - The new agent uses the target provider's default permission mode, not the stopped agent's.
+- The return prompt is a brief, not the replacement's transcript. It names the edited files, but
+  reasoning that stayed in the replacement's conversation is not copied.
+- Archiving a replacement preserves its history and the files in the workspace. It stops the
+  replacement's runtime, so the plugin waits until it is idle.
 - After a daemon restart, scheduled resumes start once a Paseo app is connected to the daemon.
 
 ## Development
