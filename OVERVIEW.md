@@ -8,10 +8,13 @@ it can return that session to review the replacement's work and then archive the
 ## How it works
 
 Quota Relay reads the turn that stopped from the agent timeline Paseo already has. It recognises
-short provider limit notices and reads the reset time from them, including a named time zone.
-Billing, credit and context-window stops are ignored, as is a notice quoted in a code block. At
-the reset, plus up to a minute of jitter, it sends one continue prompt. It tries up to three
-times per stop.
+short provider limit notices and reads the reset time from them, including compact durations such
+as `49h49m16s` and named time zones. Billing, credit and context-window stops are ignored, as is a
+notice quoted in a code block. An Antigravity quota reply emitted as a completed message is
+recognised when it is the turn's sole reply with no tool calls or reasoning. Confirming an inferred
+limit switches accounts when switching is enabled and an eligible fallback exists, or waits for the
+stated reset otherwise. At the reset, plus up to a minute of jitter, it sends one continue prompt.
+It tries up to three times per stop.
 
 A bare rate limit, such as a 429 with no reset time, is treated as a short blip: the same agent
 continues after two minutes, and the task never moves to another account.
