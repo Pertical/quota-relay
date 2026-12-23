@@ -1258,3 +1258,383 @@ test("a hung model lookup gives up after five seconds and the stop falls back to
   const [stored] = await readJobs(path);
   assert.equal(stored.kind, "resume");
 });
+
+const ANTIGRAVITY_NOTICE =
+  "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 49h49m16s.";
+const ANTIGRAVITY_MS = (49 * 3_600 + 49 * 60 + 16) * 1_000;
+
+test("antigravity synthetic quota reply auto-switches and records cooldown", async () => {
+  const path = join(dir, "antigravity-handoff.json");
+  const created: string[] = [];
+  const metadata: Array<Record<string, unknown>> = [];
+  const base = fakeApi({
+    created,
+    entries: [
+      entry({ type: "user_message", text: "Fix the failing build" }, "turn-ag"),
+      entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "turn-ag"),
+    ],
+  });
+  const api: EngineApi = {
+    ...base,
+    agents: {
+      ...base.agents,
+      ref: (id) => ({
+        ...base.agents.ref(id),
+        setMetadata: async (patch) => {
+          metadata.push(patch);
+        },
+      }),
+    },
+  };
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "antigravity, codex/gpt-5" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  const before = Date.now();
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-ag", provider: "antigravity", title: "Build fix", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-ag",
+    outcome: { kind: "completed" },
+  });
+
+  assert.deepEqual(created, ["codex/gpt-5"]);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "handoff");
+  assert.equal(stored.handoffAgentId, "agent-created");
+  const retryMs = Date.parse(stored.returnRetryAt ?? "") - before;
+  assert.ok(retryMs >= ANTIGRAVITY_MS - 5_000 && retryMs <= ANTIGRAVITY_MS + 10_000, `retryMs=${retryMs}`);
+
+  const accountsFile = JSON.parse(await (await import("node:fs/promises")).readFile(`${path}.accounts`, "utf8"));
+  const resetMs = Date.parse(accountsFile.accounts.antigravity.resetAt) - before;
+  assert.ok(resetMs >= ANTIGRAVITY_MS - 5_000 && resetMs <= ANTIGRAVITY_MS + 10_000, `resetMs=${resetMs}`);
+  assert.deepEqual(metadata, [{ "quota-relay.handedOffTo": "agent-created" }]);
+});
+
+test("antigravity synthetic quota reply schedules resume and cooldown when autoSwitch is off", async () => {
+  const path = join(dir, "antigravity-resume.json");
+  const api = fakeApi({
+    entries: [entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "turn-ag-r")],
+  });
+  const engine = createEngine(async () => settings({ autoSwitch: false }), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  const before = Date.now();
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-ag-r", provider: "antigravity", title: "Task", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-ag-r",
+    outcome: { kind: "completed" },
+  });
+
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+  const dueMs = Date.parse(stored.dueAt) - before;
+  assert.ok(dueMs >= ANTIGRAVITY_MS - 5_000 && dueMs <= ANTIGRAVITY_MS + 70_000, `dueMs=${dueMs}`);
+  const accountsFile = JSON.parse(await (await import("node:fs/promises")).readFile(`${path}.accounts`, "utf8"));
+  const resetMs = Date.parse(accountsFile.accounts.antigravity.resetAt) - before;
+  assert.ok(resetMs >= ANTIGRAVITY_MS - 5_000 && resetMs <= ANTIGRAVITY_MS + 10_000, `resetMs=${resetMs}`);
+});
+
+test("antigravity notice stays confirm when turn has tool calls, extra assistant prose, reasoning, or wrong provider", async () => {
+  const cases: Array<{ name: string; provider: string; items: Array<Record<string, unknown>> }> = [
+    {
+      name: "tool_call",
+      provider: "antigravity",
+      items: [
+        entry({ type: "tool_call", detail: { type: "read", filePath: "/repo/README.md" } }, "t1"),
+        entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "t1"),
+      ],
+    },
+    {
+      name: "extra_assistant",
+      provider: "antigravity",
+      items: [
+        entry({ type: "assistant_message", text: "The log printed this error:" }, "t1"),
+        entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "t1"),
+      ],
+    },
+    {
+      name: "reasoning",
+      provider: "antigravity",
+      items: [
+        entry({ type: "reasoning", text: "I should quote the quota message verbatim." }, "t1"),
+        entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "t1"),
+      ],
+    },
+    {
+      name: "claude_provider",
+      provider: "claude",
+      items: [entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "t1")],
+    },
+  ];
+
+  for (const tc of cases) {
+    const path = join(dir, `antigravity-guard-${tc.name}.json`);
+    const created: string[] = [];
+    const api = fakeApi({ created, entries: tc.items });
+    const engine = createEngine(
+      async () => settings({ autoSwitch: true, fallbackChain: "codex/gpt-5" }),
+      { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+    );
+
+    const before = Date.now();
+    await engine.onTurnAfter(api, {
+      agent: { id: `agent-${tc.name}`, provider: tc.provider, title: "Docs", workspaceId: "wks-1", metadata: {} },
+      turnId: "t1",
+      outcome: { kind: "completed" },
+    });
+
+    assert.deepEqual(created, [], tc.name);
+    const [stored] = await readJobs(path);
+    assert.equal(stored.kind, "confirm", tc.name);
+    const dueMs = Date.parse(stored.dueAt) - before;
+    assert.ok(dueMs >= ANTIGRAVITY_MS - 5_000, `${tc.name} dueMs=${dueMs}`);
+    const exists = await (await import("node:fs/promises"))
+      .access(`${path}.accounts`)
+      .then(() => true)
+      .catch(() => false);
+    assert.equal(exists, false, `${tc.name} must not record cooldown`);
+  }
+});
+
+test("confirming a heuristic limit hands off when autoSwitch is enabled and records cooldown", async () => {
+  const path = join(dir, "confirm-handoff.json");
+  const sent: string[] = [];
+  const created: string[] = [];
+  const metadata: Array<Record<string, unknown>> = [];
+  const base = fakeApi({
+    sent,
+    created,
+    snapshot: { status: "idle", lastUserMessageAt: null, workspaceId: "wks-1", metadata: {} },
+    entries: [
+      entry({ type: "tool_call", detail: { type: "read", filePath: "/repo/a.ts" } }, "turn-ch"),
+      entry({ type: "user_message", text: "Ship the fix" }, "turn-ch"),
+      entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "turn-ch"),
+    ],
+  });
+  const api: EngineApi = {
+    ...base,
+    agents: {
+      ...base.agents,
+      ref: (id) => ({
+        ...base.agents.ref(id),
+        setMetadata: async (patch) => {
+          metadata.push(patch);
+        },
+      }),
+    },
+  };
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "codex/gpt-5" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-ch", provider: "antigravity", title: "Ship fix", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-ch",
+    outcome: { kind: "completed" },
+  });
+  assert.equal((await readJobs(path))[0].kind, "confirm");
+
+  const result = await engine.resumeNow(api, "agent-ch");
+
+  assert.deepEqual(result, { ok: true, error: null });
+  assert.equal(sent.length, 0, "must not send DEFAULT_PROMPT to exhausted agent");
+  assert.deepEqual(created, ["codex/gpt-5"]);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "handoff");
+  assert.equal(stored.handoffAgentId, "agent-created");
+  assert.deepEqual(metadata, [{ "quota-relay.handedOffTo": "agent-created" }]);
+  const accountsFile = JSON.parse(await (await import("node:fs/promises")).readFile(`${path}.accounts`, "utf8"));
+  assert.ok(accountsFile.accounts.antigravity?.resetAt);
+});
+
+test("confirming a heuristic limit with autoSwitch on falls back to scheduling resume when handoff fails", async () => {
+  const path = join(dir, "confirm-handoff-fallback.json");
+  const sent: string[] = [];
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null, workspaceId: "wks-1" } }),
+        send: async (text: string) => {
+          sent.push(text);
+        },
+        timeline: {
+          refetch: async () => ({
+            entries: [entry({ type: "assistant_message", text: "You've hit your usage limit." }, "turn-cf")],
+          }),
+        },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            throw new Error("boom");
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "codex/gpt-5" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-cf", provider: "claude", title: "Task", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-cf",
+    outcome: { kind: "completed" },
+  });
+  const before = Date.now();
+  const result = await engine.resumeNow(api, "agent-cf");
+
+  assert.deepEqual(result, { ok: true, error: null });
+  assert.equal(sent.length, 0, "must not immediately send DEFAULT_PROMPT when handoff fails");
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+  assert.equal(stored.status, "pending");
+  const waitMs = Date.parse(stored.dueAt) - before;
+  assert.ok(waitMs >= 14 * 60_000 && waitMs <= 17 * 60_000, `waitMs=${waitMs}`);
+});
+
+test("confirming a sub-agent or transient heuristic limit does not hand off when autoSwitch is on", async () => {
+  const cases = [
+    {
+      name: "subagent",
+      agent: { id: "agent-sub", provider: "claude", title: "Sub", workspaceId: "wks-1", parentAgentId: "parent-1", metadata: {} },
+      text: "You've hit your usage limit. Try again in 2 hours.",
+      expectKind: "resume" as const,
+      expectSent: 0,
+    },
+    {
+      name: "transient",
+      agent: { id: "agent-429", provider: "claude", title: "Blip", workspaceId: "wks-1", metadata: {} },
+      text: "429 Too Many Requests",
+      expectKind: "confirm" as const,
+      expectSent: 1,
+    },
+  ];
+  for (const tc of cases) {
+    const path = join(dir, `confirm-no-switch-${tc.name}.json`);
+    const sent: string[] = [];
+    const created: string[] = [];
+    const api = fakeApi({
+      sent,
+      created,
+      snapshot: { status: "idle", lastUserMessageAt: null, workspaceId: "wks-1" },
+      entries: [entry({ type: "assistant_message", text: tc.text }, "turn-ns")],
+    });
+    const engine = createEngine(
+      async () => settings({ autoSwitch: true, fallbackChain: "codex/gpt-5" }),
+      { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+    );
+
+    await engine.onTurnAfter(api, { agent: tc.agent, turnId: "turn-ns", outcome: { kind: "completed" } });
+    const result = await engine.resumeNow(api, tc.agent.id);
+
+    assert.equal(result.ok, true, tc.name);
+    assert.deepEqual(created, [], tc.name);
+    assert.equal(sent.length, tc.expectSent, tc.name);
+    assert.equal((await readJobs(path))[0].kind, tc.expectKind, tc.name);
+  }
+});
+
+test("confirming a heuristic limit while agent is running returns error and leaves confirm row intact", async () => {
+  const path = join(dir, "confirm-running.json");
+  const created: string[] = [];
+  const api = fakeApi({
+    created,
+    snapshot: { status: "running", lastUserMessageAt: null, workspaceId: "wks-1" },
+    entries: [
+      entry({ type: "tool_call", detail: { type: "read", filePath: "/repo/a.ts" } }, "turn-cr"),
+      entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "turn-cr"),
+    ],
+  });
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "codex/gpt-5" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-cr", provider: "antigravity", title: "Run", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-cr",
+    outcome: { kind: "completed" },
+  });
+  const result = await engine.resumeNow(api, "agent-cr");
+
+  assert.deepEqual(result, { ok: false, error: "The agent is running" });
+  assert.deepEqual(created, []);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "confirm");
+  assert.equal(stored.status, "pending");
+  const exists = await (await import("node:fs/promises"))
+    .access(`${path}.accounts`)
+    .then(() => true)
+    .catch(() => false);
+  assert.equal(exists, false);
+});
+
+test("cancelling a confirm job while readTurn is in flight does not create a replacement", async () => {
+  const path = join(dir, "confirm-cancel-race.json");
+  const created: string[] = [];
+  let enteredRead!: () => void;
+  const atRead = new Promise<void>((resolve) => {
+    enteredRead = resolve;
+  });
+  let releaseRead!: () => void;
+  const readGate = new Promise<void>((resolve) => {
+    releaseRead = resolve;
+  });
+  let blockReads = false;
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null, workspaceId: "wks-1" } }),
+        send: async () => {},
+        timeline: {
+          refetch: async () => {
+            if (blockReads) {
+              enteredRead();
+              await readGate;
+            }
+            return { entries: [entry({ type: "assistant_message", text: "You've hit your usage limit. Try again in 2 hours." }, "turn-cc")] };
+          },
+        },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts) => {
+            created.push(opts.config.provider);
+            return { id: "agent-created" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "codex/gpt-5" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-cc", provider: "claude", title: "Cancel race", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-cc",
+    outcome: { kind: "completed" },
+  });
+  blockReads = true;
+  const confirming = engine.resumeNow(api, "agent-cc");
+  await atRead;
+  assert.equal(await engine.cancel("agent-cc", "confirm"), true);
+  releaseRead();
+  const result = await confirming;
+
+  assert.equal(result.ok, false);
+  assert.deepEqual(created, []);
+  assert.deepEqual(await readJobs(path), []);
+});

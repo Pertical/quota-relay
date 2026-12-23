@@ -21,6 +21,9 @@ export const JobViewSchema = z.object({
   reviewedAt: z.string().nullable().optional(),
   /** Set when automatic returns stopped for this handoff; a manual Return still works. */
   returnStoppedAt: z.string().nullable().optional(),
+  /** Set on confirm rows when the stopped agent is a sub-agent or hit a transient rate limit. */
+  subagent: z.boolean().optional(),
+  transient: z.boolean().optional(),
 });
 
 export type JobView = z.infer<typeof JobViewSchema>;

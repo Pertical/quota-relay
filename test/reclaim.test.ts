@@ -927,3 +927,41 @@ test("a handoff record whose replacements are all archived is dropped instead of
   assert.equal(sent.length, 0);
   assert.equal((await readJobs(path)).length, 0);
 });
+
+test("an antigravity synthetic quota reply during review keeps the replacement and records cooldown", async () => {
+  const path = join(dir, "review-antigravity-limit.json");
+  await writeJobs(
+    [handoffJob({ provider: "antigravity", returnedAt: new Date(Date.now() - 600_000).toISOString() })],
+    path,
+  );
+  const { api, archived, sent } = fakeApi({
+    "agent-a": {
+      provider: "antigravity",
+      status: "idle",
+      entries: [
+        entry(
+          {
+            type: "assistant_message",
+            text: "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 49h49m16s.",
+          },
+          "turn-review",
+        ),
+      ],
+    },
+    "agent-b": { provider: "codex", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-a", provider: "antigravity", title: "Task", workspaceId: "wks", metadata: { [HANDED_OFF_KEY]: "agent-b" } },
+    turnId: "turn-review",
+    outcome: { kind: "completed" },
+  });
+
+  assert.equal(archived.length, 0);
+  assert.equal(sent.length, 0);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "handoff");
+  assert.ok(stored.returnRetryAt, "review should be marked retryable");
+  assert.ok((await readAccounts(`${path}.accounts`)).antigravity?.resetAt);
+});

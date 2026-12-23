@@ -2,7 +2,7 @@ import { coolingUntil, isCooling, pruneAccounts, recordAccount, type Accounts } 
 import { briefRequests, candidateTargets, HANDOFF_LEAD, handoffPrompt, parseChain, RETURN_LEAD, returnPrompt, targetSelector, type FallbackTarget } from "../shared/handoff";
 import { appendHistory, readHistory } from "./history";
 import { recentHistory, type HistoryEntry } from "../shared/history";
-import { isLimitNotice, isStructuredLimit, isSubscriptionLimit, limitScope, parseResetAt } from "../shared/limit";
+import { isLimitNotice, isStructuredLimit, isSubscriptionLimit, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
 import { hasHeadroom, parseUsage, rankByHeadroom, type UsageInfo } from "../shared/usage";
 import { DEFAULT_PROMPT, type Settings } from "../shared/settings";
 import { pruneJobs, readJobs, writeJobs, type Job } from "./jobs";
@@ -58,6 +58,7 @@ export interface AgentSnapshot {
   lastUserMessageAt?: string | null;
   title?: string | null;
   provider?: string | null;
+  workspaceId?: string | null;
   cwd?: string | null;
   metadata?: Record<string, unknown> | null;
 }
@@ -191,6 +192,8 @@ interface TurnContext {
   user: string[];
   assistant: string[];
   errors: string[];
+  toolCalls: number;
+  reasoning: number;
 }
 
 interface TimelineItem {
@@ -387,7 +390,7 @@ export function createEngine(
 
   /** The turn's own items. Reads one whole turn and keeps it only when it is this turn. */
   async function readTurn(api: EngineApi, agentId: string, turnId: string | null): Promise<TurnContext> {
-    const context: TurnContext = { user: [], assistant: [], errors: [] };
+    const context: TurnContext = { user: [], assistant: [], errors: [], toolCalls: 0, reasoning: 0 };
     if (!turnId) return context;
     try {
       const page = await api.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
@@ -399,6 +402,10 @@ export function createEngine(
         if (item.type === "assistant_message" && typeof item.text === "string") context.assistant.push(item.text);
         else if (item.type === "user_message" && typeof item.text === "string") context.user.push(item.text);
         else if (item.type === "error" && typeof item.message === "string") context.errors.push(item.message);
+        else if (item.type === "tool_call") context.toolCalls += 1;
+        else if (item.type === "reasoning" && typeof item.text === "string" && item.text.trim().length > 0) {
+          context.reasoning += 1;
+        }
       }
     } catch (error) {
       console.error("[quota-relay] could not read the turn", codeOf(error));
@@ -1031,6 +1038,130 @@ export function createEngine(
     });
   }
 
+  async function attemptHandoff(
+    api: EngineApi,
+    event: TurnEvent,
+    settings: Settings,
+    turn: TurnContext,
+    hop: number,
+    reset: Date | null,
+    now: Date,
+    options: { requireConfirm?: boolean } = {},
+  ): Promise<"handed-off" | "already-moving" | "failed" | "cancelled"> {
+    // Turn events may overlap. The first claim creates the only replacement; a parallel event
+    // stops here and lets that handoff record its outcome instead of starting a second agent.
+    if (moving.has(event.agent.id)) return "already-moving";
+    moving.add(event.agent.id);
+    try {
+      // Record the intent before the replacement exists. A plugin reload or crash after the
+      // agent is created must not leave the source free to start a second one.
+      const claim = await serialize(async (): Promise<"claimed" | "already-moving" | "cancelled"> => {
+        const current = await jobs();
+        if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff")) {
+          return "already-moving";
+        }
+        if (
+          options.requireConfirm &&
+          !current.some((entry) => entry.agentId === event.agent.id && entry.kind === "confirm" && entry.status === "pending")
+        ) {
+          return "cancelled";
+        }
+        state.jobs = [
+          ...current.filter((entry) => entry.agentId !== event.agent.id),
+          {
+            agentId: event.agent.id,
+            provider: event.agent.provider,
+            title: event.agent.title,
+            kind: "handoff",
+            handoffAgentId: null,
+            dueAt: now.toISOString(),
+            baseline: null,
+            attempts: 0,
+            status: "pending",
+            sentAt: null,
+            returnedAt: null,
+          },
+        ];
+        await saveJobs();
+        return "claimed";
+      });
+      if (claim !== "claimed") return claim;
+
+      const moved = await handoff(api, event, settings, turn, hop);
+      if (moved.kind !== "failed") {
+        const recorded = await serialize(async () => {
+          const current = await jobs();
+          const row = current.find((entry) => entry.agentId === event.agent.id && entry.kind === "handoff");
+          // The user may have dismissed the in-flight record. Do not resurrect it.
+          if (!row) return false;
+          row.handoffAgentId = moved.kind === "ok" ? moved.id : null;
+          row.dueAt = now.toISOString();
+          row.attempts = 1;
+          row.status = "sent";
+          row.sentAt = now.toISOString();
+          // A stated reset is also tracked in the account cooldown, but keeping it on the row
+          // means a lost accounts file cannot cut the wait short. Without a reset, use the same
+          // fallback delay the resume path uses.
+          row.returnRetryAt = (reset ?? new Date(now.getTime() + FALLBACK_DELAY_MS)).toISOString();
+          state.jobs = current;
+          await saveJobs();
+          await record({
+            at: now.toISOString(),
+            agentId: event.agent.id,
+            title: event.agent.title,
+            provider: event.agent.provider,
+            outcome: "handed-off",
+            detail: moved.kind === "ok" ? targetSelector(moved.target) : `${targetSelector(moved.target)} (no id)`,
+          });
+          return true;
+        });
+        if (!recorded) {
+          // The record was dismissed while the replacement was being created. Do not leave a
+          // durable marker with no record to return it from; stop the orphaned replacement if
+          // this host can archive it.
+          console.error(`[quota-relay] handoff record for ${event.agent.id} disappeared while creating its replacement`);
+          if (moved.kind === "ok") {
+            try {
+              await api.agents.ref(moved.id).archive?.();
+            } catch (error) {
+              console.error(`[quota-relay] could not archive the orphaned replacement ${moved.id}`, codeOf(error));
+            }
+          }
+          return "cancelled";
+        }
+        // The row is the durable block; mark after it so a crash in between is repaired by the
+        // next tick's backfill instead of leaving an id in metadata with no Open-able record.
+        if (await markHandedOff(api, event.agent.id, moved.kind === "ok" ? moved.id : true)) {
+          marked.add(event.agent.id);
+        } else {
+          marked.delete(event.agent.id);
+        }
+        return "handed-off";
+      }
+
+      // The replacement was not created. Remove the intent row so the resume fallback can run.
+      const hadIntent = await serialize(async () => {
+        const current = await jobs();
+        const next = current.filter(
+          (entry) =>
+            !(
+              entry.agentId === event.agent.id &&
+              entry.kind === "handoff" &&
+              entry.status === "pending" &&
+              entry.handoffAgentId === null
+            ),
+        );
+        const removed = next.length !== current.length;
+        state.jobs = next;
+        if (removed) await saveJobs();
+        return removed;
+      });
+      return hadIntent ? "failed" : "cancelled";
+    } finally {
+      moving.delete(event.agent.id);
+    }
+  }
+
   async function onTurnAfter(api: EngineApi, event: TurnEvent): Promise<void> {
     const settings = await readSettings();
     if (!settings?.enabled) return;
@@ -1053,19 +1184,31 @@ export function createEngine(
 
     // Only a stop the provider itself reported may act unattended. Prose from the assistant is a
     // proposal, queued for the user instead: a repo file or a tool result the agent quoted must
-    // not be able to send prompts or start agents on another vendor.
+    // not be able to send prompts or start agents on another vendor. Known provider-synthetic
+    // notices emitted as normal replies qualify only when they are the turn's sole message with
+    // no tool calls or reasoning.
+    // Paseo echoes every failed turn into the timeline as `[System Error] …`, with no turnId, so a
+    // turn that ends right after (a queued background-task notification) reads that echo as its
+    // own. The failed turn already reported the stop; the echo is not new prose.
+    const assistantMessages = turn.assistant.filter(
+      (text) => !text.startsWith(SYSTEM_ERROR_PREFIX) && text.trim().length > 0,
+    );
+    const synthetic =
+      turn.toolCalls === 0 &&
+      turn.reasoning === 0 &&
+      assistantMessages.length === 1 &&
+      isSyntheticProviderLimit(event.agent.provider, assistantMessages[0])
+        ? assistantMessages[0].trim()
+        : null;
     const structured =
       (failed && isStructuredLimit(failed.message, failed.code)
         ? failed.message.trim() || failed.code || "limit reached"
         : null) ??
       turn.errors.find((text) => isLimitNotice(text)) ??
-      null;
-    // Paseo echoes every failed turn into the timeline as `[System Error] …`, with no turnId, so a
-    // turn that ends right after (a queued background-task notification) reads that echo as its
-    // own. The failed turn already reported the stop; the echo is not new prose.
+      synthetic;
     const heuristic = structured
       ? null
-      : turn.assistant.find((text) => !text.startsWith(SYSTEM_ERROR_PREFIX) && isLimitNotice(text)) ?? null;
+      : assistantMessages.find((text) => isLimitNotice(text)) ?? null;
     const notice = structured ?? heuristic;
 
     if (returning) {
@@ -1147,6 +1290,11 @@ export function createEngine(
             status: "pending",
             sentAt: null,
             returnedAt: null,
+            workspaceId: event.agent.workspaceId ?? null,
+            turnId: event.turnId ?? null,
+            subagent: Boolean(event.agent.parentAgentId),
+            transient: !isSubscriptionLimit(notice, undefined, reset),
+            scope: limitScope(notice),
           },
         ];
         await saveJobs();
@@ -1160,108 +1308,8 @@ export function createEngine(
     const canMove = settings.autoSwitch && !transient && !event.agent.parentAgentId;
 
     if (canMove && Number.isFinite(hop) && hop < settings.maxHops) {
-      // Turn events may overlap. The first claim creates the only replacement; a parallel event
-      // stops here and lets that handoff record its outcome instead of starting a second agent.
-      if (moving.has(event.agent.id)) return;
-      moving.add(event.agent.id);
-      try {
-        // Record the intent before the replacement exists. A plugin reload or crash after the
-        // agent is created must not leave the source free to start a second one.
-        const claimed = await serialize(async () => {
-          const current = await jobs();
-          if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff")) {
-            return false;
-          }
-          state.jobs = [
-            ...current.filter((entry) => entry.agentId !== event.agent.id),
-            {
-              agentId: event.agent.id,
-              provider,
-              title: event.agent.title,
-              kind: "handoff",
-              handoffAgentId: null,
-              dueAt: now.toISOString(),
-              baseline: null,
-              attempts: 0,
-              status: "pending",
-              sentAt: null,
-              returnedAt: null,
-            },
-          ];
-          await saveJobs();
-          return true;
-        });
-        if (!claimed) return;
-
-        const moved = await handoff(api, event, settings, turn, hop);
-        if (moved.kind !== "failed") {
-          const recorded = await serialize(async () => {
-            const current = await jobs();
-            const row = current.find((entry) => entry.agentId === event.agent.id && entry.kind === "handoff");
-            // The user may have dismissed the in-flight record. Do not resurrect it.
-            if (!row) return false;
-            row.handoffAgentId = moved.kind === "ok" ? moved.id : null;
-            row.dueAt = now.toISOString();
-            row.attempts = 1;
-            row.status = "sent";
-            row.sentAt = now.toISOString();
-            // A stated reset is also tracked in the account cooldown, but keeping it on the row
-            // means a lost accounts file cannot cut the wait short. Without a reset, use the same
-            // fallback delay the resume path uses.
-            row.returnRetryAt = (reset ?? new Date(now.getTime() + FALLBACK_DELAY_MS)).toISOString();
-            state.jobs = current;
-            await saveJobs();
-            await record({
-              at: now.toISOString(),
-              agentId: event.agent.id,
-              title: event.agent.title,
-              provider,
-              outcome: "handed-off",
-              detail: moved.kind === "ok" ? targetSelector(moved.target) : `${targetSelector(moved.target)} (no id)`,
-            });
-            return true;
-          });
-          if (!recorded) {
-            // The record was dismissed while the replacement was being created. Do not leave a
-            // durable marker with no record to return it from; stop the orphaned replacement if
-            // this host can archive it.
-            console.error(`[quota-relay] handoff record for ${event.agent.id} disappeared while creating its replacement`);
-            if (moved.kind === "ok") {
-              try {
-                await api.agents.ref(moved.id).archive?.();
-              } catch (error) {
-                console.error(`[quota-relay] could not archive the orphaned replacement ${moved.id}`, codeOf(error));
-              }
-            }
-            return;
-          }
-          // The row is the durable block; mark after it so a crash in between is repaired by the
-          // next tick's backfill instead of leaving an id in metadata with no Open-able record.
-          if (await markHandedOff(api, event.agent.id, moved.kind === "ok" ? moved.id : true)) {
-            marked.add(event.agent.id);
-          } else {
-            marked.delete(event.agent.id);
-          }
-          return;
-        }
-
-        // The replacement was not created. Remove the intent row so the resume fallback can run.
-        await serialize(async () => {
-          const current = await jobs();
-          state.jobs = current.filter(
-            (entry) =>
-              !(
-                entry.agentId === event.agent.id &&
-                entry.kind === "handoff" &&
-                entry.status === "pending" &&
-                entry.handoffAgentId === null
-              ),
-          );
-          await saveJobs();
-        });
-      } finally {
-        moving.delete(event.agent.id);
-      }
+      const result = await attemptHandoff(api, event, settings, turn, hop, reset, now);
+      if (result !== "failed") return;
     }
 
     await serialize(async () => {
@@ -1647,20 +1695,109 @@ export function createEngine(
       await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
       return { ok: false, error: "This session was handed off to another agent" };
     }
-    // Confirming a limit whose reset is still ahead schedules the continue for that reset: sending
-    // now would only stop again and spend one of the tries.
-    if (job.kind === "confirm" && Date.parse(job.dueAt) > Date.now()) {
-      const scheduled = await serialize(async () => {
-        const list = await jobs();
-        const target = list.find((entry) => entry.agentId === agentId && entry.kind === "confirm" && entry.status === "pending");
-        if (!target || list.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) return false;
-        target.kind = "resume";
-        target.dueAt = new Date(Date.parse(target.dueAt) + jitter()).toISOString();
-        target.baseline = snapshot.lastUserMessageAt ?? new Date().toISOString();
-        await saveJobs();
-        return true;
-      });
-      return scheduled ? { ok: true, error: null } : { ok: false, error: "Nothing is scheduled for this agent" };
+    // Confirming a heuristic limit either hands off (when auto-switch is enabled and eligible)
+    // or schedules a resume for the stated reset instead of sending into an active limit.
+    if (job.kind === "confirm") {
+      const now = new Date();
+      const dueMs = Date.parse(job.dueAt);
+      const reset = Number.isFinite(dueMs) && dueMs > now.getTime() ? new Date(dueMs) : null;
+      const scope = job.scope ?? "unknown";
+      const hop = Number(snapshot.metadata?.[HOP_KEY] ?? 0);
+      const workspaceId = snapshot.workspaceId ?? job.workspaceId ?? null;
+      const chain = parseChain(settings.fallbackChain);
+      const canMove =
+        settings.autoSwitch &&
+        !job.transient &&
+        !job.subagent &&
+        Number.isFinite(hop) &&
+        hop < settings.maxHops &&
+        Boolean(workspaceId) &&
+        Boolean(api.workspaces) &&
+        candidateTargets(chain, job.provider).length > 0;
+      if (canMove && snapshot.status === "running") {
+        return { ok: false, error: "The agent is running" };
+      }
+      if (reset) {
+        await serialize(async () => {
+          const list = await jobs();
+          const stillConfirm = list.some(
+            (entry) => entry.agentId === agentId && entry.kind === "confirm" && entry.status === "pending",
+          );
+          if (!stillConfirm || list.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) return;
+          const currentAccounts = await accounts();
+          const next = recordAccount(currentAccounts, job.provider, reset, scope, now);
+          if (next !== currentAccounts) {
+            state.accounts = next;
+            await writeAccounts(next, store?.accounts).catch((error) =>
+              console.error("[quota-relay] could not save accounts", codeOf(error)),
+            );
+          }
+        });
+      }
+      if (canMove) {
+        const liveTitle = sessionDisplayName(refreshed?.project?.workspaceName, snapshot.title) ?? job.title;
+        const turn = await readTurn(api, agentId, job.turnId ?? null);
+        const syntheticEvent: TurnEvent = {
+          agent: {
+            id: agentId,
+            provider: job.provider,
+            title: liveTitle,
+            workspaceId,
+            cwd: snapshot.cwd ?? undefined,
+            metadata: snapshot.metadata ?? null,
+            parentAgentId: null,
+          },
+          turnId: job.turnId ?? null,
+          outcome: { kind: "completed" },
+        };
+        const result = await attemptHandoff(api, syntheticEvent, settings, turn, hop, reset, now, {
+          requireConfirm: true,
+        });
+        if (result === "handed-off") return { ok: true, error: null };
+        if (result === "already-moving") return { ok: false, error: "This session was handed off to another agent" };
+        if (result === "cancelled") return { ok: false, error: "Nothing is scheduled for this agent" };
+
+        const base = await dueWhen(job.provider, reset, Boolean(job.transient), now);
+        const scheduled = await serialize(async () => {
+          const list = await jobs();
+          if (list.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) return false;
+          state.jobs = [
+            ...list.filter((entry) => entry.agentId !== agentId),
+            {
+              agentId,
+              provider: job.provider,
+              title: liveTitle,
+              kind: "resume",
+              handoffAgentId: null,
+              dueAt: new Date(base.getTime() + jitter()).toISOString(),
+              baseline: snapshot.lastUserMessageAt ?? now.toISOString(),
+              attempts: 0,
+              status: "pending",
+              sentAt: null,
+              returnedAt: null,
+            },
+          ];
+          await saveJobs();
+          return true;
+        });
+        return scheduled
+          ? { ok: true, error: null }
+          : { ok: false, error: "This session was handed off to another agent" };
+      }
+      const waitUntil = reset ?? coolingUntil(await accounts(), job.provider, now);
+      if (waitUntil && waitUntil.getTime() > now.getTime()) {
+        const scheduled = await serialize(async () => {
+          const list = await jobs();
+          const target = list.find((entry) => entry.agentId === agentId && entry.kind === "confirm" && entry.status === "pending");
+          if (!target || list.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) return false;
+          target.kind = "resume";
+          target.dueAt = new Date(waitUntil.getTime() + jitter()).toISOString();
+          target.baseline = snapshot.lastUserMessageAt ?? now.toISOString();
+          await saveJobs();
+          return true;
+        });
+        return scheduled ? { ok: true, error: null } : { ok: false, error: "Nothing is scheduled for this agent" };
+      }
     }
     if (snapshot.status === "running") return { ok: false, error: "The agent is running" };
     if (job.baseline && snapshot.lastUserMessageAt && Date.parse(snapshot.lastUserMessageAt) > Date.parse(job.baseline)) {

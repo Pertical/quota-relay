@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.1
+
+- **Antigravity quota stops auto-switch and record cooldowns.** Antigravity emits quota stops as a
+  completed assistant reply instead of a failed turn. A single exact-matching Antigravity quota
+  notice in a turn with no tool calls or reasoning is now treated as a reported stop, so it records
+  the cooldown and hands off (or schedules a resume) without waiting for confirmation. Quoted
+  notices and turns with other prose, tool calls, or reasoning still require confirmation.
+- **Compact Go-style reset durations parse.** Added `m` for minutes and replaced the word boundary
+  after duration units so compact strings like `49h49m16s`, `2h30m`, and `1d12h30m15s` (plus
+  `within 15m`) parse cleanly while rejecting tokens like `500ms`, `3 months`, and `1st`.
+- **Confirm hands off when switching is enabled.** Confirming a limit seen in an agent's message
+  now records any stated reset cooldown and routes through the handoff path when auto-switch is on
+  and an eligible fallback exists (falling back to scheduling a resume if handoff fails), instead
+  of immediately sending the continue prompt to the exhausted agent.
+
 ## 0.3.0
 
 - **A background-task turn no longer cancels a scheduled resume.** Paseo copies a failed turn's

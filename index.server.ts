@@ -31,6 +31,8 @@ const view = (job: WaitingJob) => ({
   returnRetryAt: job.returnRetryAt ?? null,
   reviewedAt: job.reviewedAt ?? null,
   returnStoppedAt: job.returnStoppedAt ?? null,
+  subagent: job.subagent,
+  transient: job.transient,
 });
 
 export default function contribute(server: PluginServerContext) {

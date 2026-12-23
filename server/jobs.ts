@@ -41,6 +41,12 @@ export const JobSchema = z.object({
   /** When automatic returns stopped for this record (review cancelled, tries used up, or the
    * original used since the handoff). A manual Return still works and clears it. */
   returnStoppedAt: z.string().nullable().optional(),
+  /** Optional metadata on confirm rows so confirming can hand off without storing conversation text. */
+  workspaceId: z.string().nullable().optional(),
+  turnId: z.string().nullable().optional(),
+  subagent: z.boolean().optional(),
+  transient: z.boolean().optional(),
+  scope: z.enum(["session", "weekly", "daily", "model", "unknown"]).optional(),
 });
 
 export type Job = z.output<typeof JobSchema>;

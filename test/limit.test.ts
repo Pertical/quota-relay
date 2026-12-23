@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isLimitNotice, limitScope, parseResetAt } from "../shared/limit";
+import { isLimitNotice, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
 
 const now = new Date("2026-11-25T02:00:00.000Z");
 
@@ -125,4 +125,44 @@ test("a long number that is not an epoch is not a date", () => {
 test("inline code and tilde fences are treated as quoting", () => {
   assert.equal(isLimitNotice("The docs say `You've hit your usage limit. Try again in 2 hours.`"), false);
   assert.equal(isLimitNotice("~~~\nYou've hit your usage limit. Try again in 2 hours.\n~~~"), false);
+});
+
+test("compact Go-style durations parse cleanly with safe boundaries", () => {
+  const antigravity =
+    "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 49h49m16s.";
+  assert.equal(isLimitNotice(antigravity), true);
+  assert.equal(parseResetAt(antigravity, now)?.toISOString(), "2026-11-27T03:49:16.000Z");
+
+  assert.equal(parseResetAt("Resets in 2h30m", now)?.toISOString(), "2026-11-25T04:30:00.000Z");
+  assert.equal(parseResetAt("Resets in 90s", now)?.toISOString(), "2026-11-25T02:01:30.000Z");
+  assert.equal(parseResetAt("Resets in 5m", now)?.toISOString(), "2026-11-25T02:05:00.000Z");
+  assert.equal(parseResetAt("Resets in 1d12h30m15s", now)?.toISOString(), "2026-11-26T14:30:15.000Z");
+  assert.equal(parseResetAt("Resets within 15m", now)?.toISOString(), "2026-11-25T02:15:00.000Z");
+
+  assert.equal(parseResetAt("Retry after 500ms", now), null);
+  assert.equal(parseResetAt("Try again in 3 months", now), null);
+  assert.equal(parseResetAt("Resets in 1st place", now), null);
+  assert.equal(
+    parseResetAt("Your limit in 3 months. Resets in 2h30m.", now)?.toISOString(),
+    "2026-11-25T04:30:00.000Z",
+  );
+});
+
+test("synthetic provider limit matching is strict and scoped to antigravity", () => {
+  const exact =
+    "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 49h49m16s.";
+  assert.equal(isSyntheticProviderLimit("antigravity", exact), true);
+  assert.equal(isSyntheticProviderLimit("antigravity/gemini-pro", exact), true);
+  assert.equal(isSyntheticProviderLimit("antigravity-work", exact), true);
+  assert.equal(
+    isSyntheticProviderLimit(
+      "antigravity",
+      "Individual quota reached. Please upgrade your subscription to increase your limits.",
+    ),
+    true,
+  );
+  assert.equal(isSyntheticProviderLimit("claude", exact), false);
+  assert.equal(isSyntheticProviderLimit("antigravityx", exact), false);
+  assert.equal(isSyntheticProviderLimit("antigravity", `Note: ${exact}`), false);
+  assert.equal(isSyntheticProviderLimit("antigravity", `${exact}\nHere is the next step.`), false);
 });

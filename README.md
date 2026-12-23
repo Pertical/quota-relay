@@ -39,8 +39,9 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
 ## How it behaves
 
 - **Resume.** The reset time is read from the provider's notice: ISO timestamps, epoch seconds,
-  `in 2 hours 10 minutes`, and `resets 3pm (Asia/Tokyo)` all work. At that time, plus up to a
-  minute of jitter, it sends one continue prompt. Up to three tries per stop.
+  `in 2 hours 10 minutes`, compact durations like `49h49m16s`, and `resets 3pm (Asia/Tokyo)` all
+  work. At that time, plus up to a minute of jitter, it sends one continue prompt. Up to three
+  tries per stop.
 - **Rate-limit blips.** A bare `429 Too Many Requests` with no reset is not a used-up
   subscription. It waits two minutes on the same agent and never switches accounts.
 - **Switch accounts.** A new agent starts in the same workspace on the next account that is not

@@ -4,6 +4,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { groupByProject } from "../shared/group";
+import { candidateTargets, parseChain } from "../shared/handoff";
 import { cancelRpc, listRpc, resumeNowRpc, returnNowRpc, waitingJobs, type JobView } from "../shared/rpc";
 import { relaySettings } from "../shared/settings";
 
@@ -111,6 +112,8 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   const pending = waitingJobs(jobs);
   // Same-project sessions share one heading, so two "continue" sessions are distinguishable.
   const pendingGroups = groupByProject(pending);
+  const switchReady = settingsReady && settings.values.autoSwitch && settings.values.maxHops > 0;
+  const chain = switchReady ? parseChain(settings.values.fallbackChain) : [];
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.body}>
@@ -172,9 +175,24 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
                 <Text style={styles.name}>{job.title ?? job.agentId.slice(0, 8)}</Text>
                 <Text style={styles.detail}>
                   {job.kind === "confirm"
-                    ? Date.parse(job.dueAt) > Date.now()
-                      ? `${job.provider} · limit seen in the agent's message — confirm to resume at ${when(job.dueAt)}`
-                      : `${job.provider} · limit seen in the agent's message — confirm to send`
+                    ? (() => {
+                        const canSwitch =
+                          switchReady &&
+                          !job.transient &&
+                          !job.subagent &&
+                          candidateTargets(chain, job.provider).length > 0;
+                        const resetAhead = Date.parse(job.dueAt) > Date.now();
+                        if (canSwitch && resetAhead) {
+                          return `${job.provider} · limit seen in the agent's message — confirm to switch accounts, or resume at ${when(job.dueAt)}`;
+                        }
+                        if (canSwitch) {
+                          return `${job.provider} · limit seen in the agent's message — confirm to switch accounts`;
+                        }
+                        if (resetAhead) {
+                          return `${job.provider} · limit seen in the agent's message — confirm to resume at ${when(job.dueAt)}`;
+                        }
+                        return `${job.provider} · limit seen in the agent's message — confirm to send`;
+                      })()
                     : `${job.provider} · resumes at ${when(job.dueAt)}${job.attempts > 0 ? ` · ${job.attempts} sent` : ""}`}
                 </Text>
                 <View style={styles.actions}>

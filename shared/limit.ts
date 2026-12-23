@@ -43,11 +43,37 @@ const MAX_EPOCH_MS = Date.UTC(2032, 0, 1);
 
 const UNITS: Record<string, number> = {
   second: 1_000, seconds: 1_000, sec: 1_000, secs: 1_000, s: 1_000,
-  minute: 60_000, minutes: 60_000, min: 60_000, mins: 60_000,
+  minute: 60_000, minutes: 60_000, min: 60_000, mins: 60_000, m: 60_000,
   hour: 3_600_000, hours: 3_600_000, hr: 3_600_000, hrs: 3_600_000, h: 3_600_000,
   day: 86_400_000, days: 86_400_000, d: 86_400_000,
   week: 604_800_000, weeks: 604_800_000, w: 604_800_000,
 };
+
+const DURATION_UNIT = "(?:weeks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)";
+const DURATION_TOKEN = `\\d+(?:\\.\\d+)?\\s*${DURATION_UNIT}(?![a-z_])`;
+const RELATIVE_RESET = new RegExp(`\\b(?:within|in|after)\\s+((?:${DURATION_TOKEN}(?:[,\\s]+and\\s+|[,\\s]*))+)`, "i");
+const RELATIVE_PART = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(${DURATION_UNIT})(?![a-z_])`, "gi");
+
+const ANTIGRAVITY_PROVIDER = /^antigravity(?:[-_/:]|$)/i;
+const ANTIGRAVITY_QUOTA_NOTICE = new RegExp(
+  `^(?:⚠\\uFE0F?\\s*)?Individual quota reached\\. Please upgrade your subscription to increase your limits\\.(?:\\s*Resets in\\s+${DURATION_TOKEN}(?:[,\\s]*${DURATION_TOKEN})*)?\\.?$`,
+  "i",
+);
+
+/**
+ * Provider-synthetic quota notices emitted as normal assistant replies instead of failed turns.
+ * Matched strictly (anchored, full-message) and only for known providers, so callers can treat
+ * a single-message turn with no tool calls or reasoning as a structured stop without trusting
+ * arbitrary prose.
+ */
+export function isSyntheticProviderLimit(provider: string, text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed || trimmed.length > NOTICE_MAX_CHARS) return false;
+  if (ANTIGRAVITY_PROVIDER.test(provider.trim())) {
+    return ANTIGRAVITY_QUOTA_NOTICE.test(trimmed);
+  }
+  return false;
+}
 
 export function isLimitNotice(text: string): boolean {
   const trimmed = text.trim();
@@ -113,17 +139,12 @@ function positive(date: Date | null, now: Date): Date | null {
   return date.getTime() > now.getTime() ? date : null;
 }
 
-/** `2 hours 10 minutes`, `3 days`, `90 minutes`, `45s`. */
+/** `2 hours 10 minutes`, `3 days`, `90 minutes`, `45s`, `49h49m16s`. */
 function relative(text: string, now: Date): Date | null {
-  const match =
-    /(?:in|after)\s+((?:\d+(?:\.\d+)?\s*(?:weeks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|seconds?|secs?|s)\b[,\s]*)+)/i.exec(
-      text,
-    );
+  const match = RELATIVE_RESET.exec(text);
   if (!match) return null;
   let ms = 0;
-  for (const part of match[1].matchAll(
-    /(\d+(?:\.\d+)?)\s*(weeks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|seconds?|secs?|s)\b/gi,
-  )) {
+  for (const part of match[1].matchAll(RELATIVE_PART)) {
     const unit = UNITS[part[2].toLowerCase()];
     if (unit) ms += Number(part[1]) * unit;
   }
