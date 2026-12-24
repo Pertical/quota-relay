@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createEngine, type EngineApi, type WaitingJob } from "./server/engine";
 import { buildProviderCatalog } from "./shared/providers";
 import { checkChain, parseChain } from "./shared/handoff";
-import { cancelRpc, checkChainRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc } from "./shared/rpc";
+import { cancelRpc, checkChainRpc, clearAccountRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc } from "./shared/rpc";
 import { parseUsage, type UsageInfo } from "./shared/usage";
 import { relaySettings, type Settings } from "./shared/settings";
 
@@ -93,6 +93,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(returnNowRpc, async ({ agentId }, context) => {
     const paseo = remember(context.paseo);
     return engine.returnNow(paseo, agentId);
+  });
+  server.handle(clearAccountRpc, async ({ provider }, context) => {
+    remember(context.paseo);
+    return { ok: await engine.clearAccount(provider) };
   });
   server.handle(checkChainRpc, async ({ chain }, context) => {
     remember(context.paseo);

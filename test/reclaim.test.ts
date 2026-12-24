@@ -965,3 +965,35 @@ test("an antigravity synthetic quota reply during review keeps the replacement a
   assert.ok(stored.returnRetryAt, "review should be marked retryable");
   assert.ok((await readAccounts(`${path}.accounts`)).antigravity?.resetAt);
 });
+
+test("return now succeeds when fresh usage shows the original account refilled", async () => {
+  const path = join(dir, "return-refilled.json");
+  await writeJobs([handoffJob()], path);
+  const updatedAt = new Date(Date.now() - 60_000).toISOString();
+  await writeAccounts(
+    { claude: { resetAt: new Date(Date.now() + 3 * 3_600_000).toISOString(), scope: "session", updatedAt } },
+    `${path}.accounts`,
+  );
+  const { api: base, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const api: EngineApi = {
+    ...base,
+    providers: {
+      listUsage: async () => ({
+        fetchedAt: new Date(Date.now() + 1_000).toISOString(),
+        providers: [
+          { providerId: "claude", status: "available", windows: [{ id: "five_hour", label: "5-hour", remainingPct: 100 }] },
+        ],
+      }),
+    },
+  };
+  const engine = engineAt(path);
+
+  const result = await engine.returnNow(api, "agent-a");
+
+  assert.deepEqual(result, { ok: true, error: null });
+  assert.equal(sent.length, 1);
+  assert.equal((await readAccounts(`${path}.accounts`)).claude, undefined);
+});

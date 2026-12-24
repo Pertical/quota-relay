@@ -5,7 +5,7 @@ import { useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { groupByProject } from "../shared/group";
 import { candidateTargets, parseChain } from "../shared/handoff";
-import { cancelRpc, listRpc, resumeNowRpc, returnNowRpc, waitingJobs, type JobView } from "../shared/rpc";
+import { cancelRpc, clearAccountRpc, listRpc, resumeNowRpc, returnNowRpc, waitingJobs, type JobView } from "../shared/rpc";
 import { relaySettings } from "../shared/settings";
 
 /** Shared with the sidebar row, so both read one query instead of polling twice. */
@@ -38,6 +38,7 @@ function when(iso: string): string {
 export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   const list = useRpc(listRpc);
   const cancel = useRpc(cancelRpc);
+  const clearAccount = useRpc(clearAccountRpc);
   const resumeNow = useRpc(resumeNowRpc);
   const returnNow = useRpc(returnNowRpc);
   const settings = useSettings(relaySettings);
@@ -53,6 +54,10 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   });
   const sendNow = useMutation({ mutationFn: (agentId: string) => resumeNow({ agentId }), onSuccess: invalidate });
   const sendReturn = useMutation({ mutationFn: (agentId: string) => returnNow({ agentId }), onSuccess: invalidate });
+  const clearCooldown = useMutation({
+    mutationFn: (provider: string) => clearAccount({ provider }),
+    onSuccess: invalidate,
+  });
 
   const settingsReady = settings.status === "ready";
   const enabled = settingsReady && settings.values.enabled;
@@ -108,7 +113,12 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
     : cancelJob.data && !cancelJob.data.ok
       ? "Nothing to cancel; the list was out of date"
       : null;
-  const actionError = sendError ?? returnError ?? cancelError ?? saveError;
+  const clearError = clearCooldown.error
+    ? "Could not reach the daemon"
+    : clearCooldown.data && !clearCooldown.data.ok
+      ? "Nothing to clear; the list was out of date"
+      : null;
+  const actionError = sendError ?? returnError ?? cancelError ?? clearError ?? saveError;
   const pending = waitingJobs(jobs);
   // Same-project sessions share one heading, so two "continue" sessions are distinguishable.
   const pendingGroups = groupByProject(pending);
@@ -152,12 +162,22 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
         <>
           <Text style={styles.section}>Accounts out of quota</Text>
           {accounts.map((account) => (
-            <View key={account.provider} style={styles.card}>
-              <Text style={styles.name}>{account.provider}</Text>
-              <Text style={styles.detail}>
-                free again at {when(account.resetAt)}
-                {account.scope && account.scope !== "unknown" ? ` · ${account.scope} limit` : ""}
-              </Text>
+            <View key={account.provider} style={styles.row}>
+              <View style={{ gap: 2, flexShrink: 1 }}>
+                <Text style={styles.name}>{account.provider}</Text>
+                <Text style={styles.detail}>
+                  free again at {when(account.resetAt)}
+                  {account.scope && account.scope !== "unknown" ? ` · ${account.scope} limit` : ""}
+                </Text>
+              </View>
+              <Pressable
+                accessibilityRole="button"
+                accessibilityLabel={`Clear out-of-quota status for ${account.provider}`}
+                style={styles.button}
+                onPress={() => clearCooldown.mutate(account.provider)}
+              >
+                <Text style={styles.buttonText}>Clear</Text>
+              </Pressable>
             </View>
           ))}
         </>

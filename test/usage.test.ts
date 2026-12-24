@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hasHeadroom, parseUsage, rankByHeadroom } from "../shared/usage";
+import { hasHeadroom, parseUsage, rankByHeadroom, reconcileAccountsWithUsage } from "../shared/usage";
 
 const payload = {
   fetchedAt: "2026-11-25T03:00:00.000Z",
@@ -86,4 +86,126 @@ test("a spent window blocks selection until its reset passes", () => {
   assert.equal(hasHeadroom(usage, "unknown", 1, now), true);
   assert.equal(hasHeadroom(usage, "healthy", 1, now), true);
   assert.equal(hasHeadroom(new Map(), "missing", 1, now), true);
+});
+
+test("parseUsage captures provider status, fetchedAt, and window metadata", () => {
+  const usage = parseUsage(payload);
+  const claude = usage.get("claude");
+  assert.equal(claude?.status, "available");
+  assert.equal(claude?.fetchedAt, "2026-11-25T03:00:00.000Z");
+  assert.deepEqual(claude?.windows, [
+    { id: "5h", label: "5-hour", summary: true, remainingPct: 20, resetsAt: "2026-11-25T05:00:00.000Z" },
+  ]);
+  assert.equal(usage.get("broken")?.status, "error");
+});
+
+test("reconcileAccountsWithUsage clears stale cooldowns only from fresh refilled reports", () => {
+  const now = new Date("2026-12-23T14:00:00.000Z");
+  const updatedAt = "2026-12-23T13:50:00.000Z";
+  const resetAt = "2026-12-23T17:20:00.000Z";
+  const base = { claude: { resetAt, scope: "session" as const, updatedAt } };
+
+  // Fresh refill clears session cooldown.
+  const freshRefill = parseUsage({
+    fetchedAt: "2026-12-23T13:55:00.000Z",
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        windows: [
+          { id: "five_hour", label: "5-hour", remainingPct: 100, resetsAt: "2026-12-23T18:55:00.000Z" },
+          { id: "seven_day", label: "Weekly", remainingPct: 60, resetsAt: "2026-12-28T00:00:00.000Z" },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(reconcileAccountsWithUsage(base, freshRefill, now), {});
+
+  // Stale fetchedAt <= updatedAt keeps cooldown.
+  const stale = parseUsage({
+    fetchedAt: updatedAt,
+    providers: [{ providerId: "claude", status: "available", windows: [{ id: "five_hour", label: "5-hour", remainingPct: 100 }] }],
+  });
+  assert.equal(reconcileAccountsWithUsage(base, stale, now), base);
+
+  // Missing fetchedAt keeps cooldown.
+  const noFetchTime = parseUsage({
+    providers: [{ providerId: "claude", status: "available", windows: [{ id: "five_hour", label: "5-hour", remainingPct: 100 }] }],
+  });
+  assert.equal(reconcileAccountsWithUsage(base, noFetchTime, now), base);
+
+  // Non-available status keeps cooldown.
+  const unavailable = parseUsage({
+    fetchedAt: "2026-12-23T13:55:00.000Z",
+    providers: [{ providerId: "claude", status: "error", windows: [{ id: "five_hour", label: "5-hour", remainingPct: 100 }] }],
+  });
+  assert.equal(reconcileAccountsWithUsage(base, unavailable, now), base);
+
+  // Small rounding lag (2% < 5%) keeps cooldown.
+  const tiny = parseUsage({
+    fetchedAt: "2026-12-23T13:55:00.000Z",
+    providers: [{ providerId: "claude", status: "available", windows: [{ id: "five_hour", label: "5-hour", remainingPct: 2 }] }],
+  });
+  assert.equal(reconcileAccountsWithUsage(base, tiny, now), base);
+
+  // Weekly spent blocks clearing a session cooldown.
+  const weeklySpent = parseUsage({
+    fetchedAt: "2026-12-23T13:55:00.000Z",
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        windows: [
+          { id: "five_hour", label: "5-hour", remainingPct: 100 },
+          { id: "seven_day", label: "Weekly", remainingPct: 0, resetsAt: "2026-12-25T00:00:00.000Z" },
+        ],
+      },
+    ],
+  });
+  const shifted = reconcileAccountsWithUsage(base, weeklySpent, now);
+  assert.equal(shifted.claude.resetAt, "2026-12-25T00:00:00.000Z");
+
+  // Spent model sub-window does not block clearing a session cooldown.
+  const opusSpent = parseUsage({
+    fetchedAt: "2026-12-23T13:55:00.000Z",
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        windows: [
+          { id: "five_hour", label: "5-hour", remainingPct: 90 },
+          { id: "seven_day_opus", label: "Opus", remainingPct: 0, resetsAt: "2026-12-25T00:00:00.000Z" },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(reconcileAccountsWithUsage(base, opusSpent, now), {});
+
+  // Model-scoped cooldown requires the model window itself to refill.
+  const modelBase = { claude: { resetAt, scope: "model" as const, updatedAt } };
+  assert.equal(reconcileAccountsWithUsage(modelBase, opusSpent, now).claude.resetAt, "2026-12-25T00:00:00.000Z");
+  const opusRefilled = parseUsage({
+    fetchedAt: "2026-12-23T13:55:00.000Z",
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        windows: [{ id: "seven_day_opus", label: "Opus", remainingPct: 50 }],
+      },
+    ],
+  });
+  assert.deepEqual(reconcileAccountsWithUsage(modelBase, opusRefilled, now), {});
+
+  // Shifted resetsAt while still spent updates the stored cooldown.
+  const shiftedSpent = parseUsage({
+    fetchedAt: "2026-12-23T13:55:00.000Z",
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        windows: [{ id: "five_hour", label: "5-hour", remainingPct: 0, resetsAt: "2026-12-23T18:00:00.000Z" }],
+      },
+    ],
+  });
+  assert.equal(reconcileAccountsWithUsage(base, shiftedSpent, now).claude.resetAt, "2026-12-23T18:00:00.000Z");
 });
