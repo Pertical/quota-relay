@@ -33,7 +33,9 @@ same on demand and works in every case.
 ## Setup
 
 Nothing is required to resume after a limit. The Quota Relay screen lists waiting agents by
-project and current session name, with **Resume now** and **Cancel**.
+project and current session name, with **Resume now** and **Cancel**, and accounts out of quota
+with **Clear**. Cooldowns also clear automatically once Paseo reports fresh quota again (for
+example after a reset card) or after a turn completes without a limit.
 
 To switch accounts, open the plugin's settings, turn on **Switch account instead of waiting**, and
 add accounts in the order to try. Each account is picked from Paseo's providers and models. Only

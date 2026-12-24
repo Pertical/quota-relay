@@ -1,9 +1,9 @@
-import { coolingUntil, isCooling, pruneAccounts, recordAccount, type Accounts } from "../shared/accounts";
+import { clearAccount as dropAccount, coolingUntil, isCooling, pruneAccounts, recordAccount, type Accounts } from "../shared/accounts";
 import { briefRequests, candidateTargets, HANDOFF_LEAD, handoffPrompt, parseChain, RETURN_LEAD, returnPrompt, targetSelector, type FallbackTarget } from "../shared/handoff";
 import { appendHistory, readHistory } from "./history";
 import { recentHistory, type HistoryEntry } from "../shared/history";
 import { isLimitNotice, isStructuredLimit, isSubscriptionLimit, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
-import { hasHeadroom, parseUsage, rankByHeadroom, type UsageInfo } from "../shared/usage";
+import { hasHeadroom, parseUsage, rankByHeadroom, reconcileAccountsWithUsage, type UsageInfo } from "../shared/usage";
 import { DEFAULT_PROMPT, type Settings } from "../shared/settings";
 import { pruneJobs, readJobs, writeJobs, type Job } from "./jobs";
 import { readAccounts, writeAccounts } from "./accounts-store";
@@ -73,6 +73,9 @@ interface SnapshotModelLike {
 export interface AgentNamesApi {
   agents: Pick<EngineApi["agents"], "list">;
 }
+
+/** The part of the SDK `list()` uses for names, projects, and reconciling live usage. */
+export type ListApi = AgentNamesApi & Pick<EngineApi, "providers">;
 
 /** What a refresh reports: the agent, and the workspace placement Paseo names it by. */
 export interface AgentRefresh {
@@ -274,20 +277,67 @@ export function createEngine(
   const marked = new Set<string>();
 
   /** Usage sources are read through Paseo, cached briefly, and never allowed to block a handoff. */
-  async function usageSnapshot(api: EngineApi): Promise<Map<string, UsageInfo> | null> {
-    if (usageCache && Date.now() - usageCache.at < 60_000) return usageCache.usage;
+  async function usageSnapshot(
+    api: Pick<EngineApi, "providers">,
+    options: { maxAgeMs?: number; timeoutMs?: number } = {},
+  ): Promise<Map<string, UsageInfo> | null> {
+    const maxAgeMs = options.maxAgeMs ?? 60_000;
+    const timeoutMs = options.timeoutMs ?? 5_000;
+    if (maxAgeMs > 0 && usageCache && Date.now() - usageCache.at < maxAgeMs) return usageCache.usage;
     if (!api.providers?.listUsage) return null;
     try {
-      const usage = await Promise.race([
+      const usage = await withTimeout(
         api.providers.listUsage({}).then(parseUsage),
-        new Promise<null>((resolve) => setTimeout(() => resolve(null), 5_000)),
-      ]);
+        timeoutMs,
+        "listUsage",
+      );
       if (usage) usageCache = { at: Date.now(), usage };
       return usage;
     } catch (error) {
       console.error("[quota-relay] could not read usage; keeping chain order", codeOf(error));
       return null;
     }
+  }
+
+  async function applyAccountReconcile(usage: Map<string, UsageInfo> | null, now: Date): Promise<Accounts> {
+    return serialize(async () => {
+      const current = await accounts();
+      const next = usage ? reconcileAccountsWithUsage(current, usage, now) : pruneAccounts(current, now);
+      if (next !== current) {
+        state.accounts = next;
+        await writeAccounts(next, store?.accounts).catch((error) =>
+          console.error("[quota-relay] could not save accounts", codeOf(error)),
+        );
+      }
+      return state.accounts ?? next;
+    });
+  }
+
+  async function reconcileCoolingAccounts(
+    api?: Pick<EngineApi, "providers">,
+    now: Date = new Date(),
+    options?: { maxAgeMs?: number; timeoutMs?: number },
+  ): Promise<Accounts> {
+    const before = await accounts();
+    if (Object.keys(before).length === 0) return before;
+    const hasFuture = Object.keys(pruneAccounts(before, now)).length > 0;
+    const usage = hasFuture && api ? await usageSnapshot(api, options) : null;
+    return applyAccountReconcile(usage, now);
+  }
+
+  async function clearAccount(provider: string): Promise<boolean> {
+    return serialize(async () => {
+      const current = await accounts();
+      const next = dropAccount(current, provider);
+      if (next === current) return false;
+      state.accounts = next;
+      usageCache = null;
+      await writeAccounts(next, store?.accounts).catch((error) =>
+        console.error("[quota-relay] could not save accounts", codeOf(error)),
+      );
+      console.error(`[quota-relay] cleared cooldown for ${provider}`);
+      return true;
+    });
   }
 
   const serialize = <T>(work: () => Promise<T>): Promise<T> => {
@@ -523,8 +573,8 @@ export function createEngine(
   ): Promise<HandoffResult> {
     const chain = parseChain(settings.fallbackChain);
     const now = new Date();
-    const free = await accounts();
     const usage = (await usageSnapshot(api)) ?? new Map<string, UsageInfo>();
+    const free = await applyAccountReconcile(usage, now);
     const candidates = candidateTargets(chain, event.agent.provider, {
       cooling: (provider) => isCooling(free, provider, now),
     }).filter((target) => hasHeadroom(usage, target.provider, 1, now));
@@ -745,7 +795,10 @@ export function createEngine(
     manual: boolean,
   ): Promise<{ ok: boolean; error: string | null }> {
     // A missing cooldown record means the reset has already passed (or was never stated).
-    const free = await accounts();
+    let free = await accounts();
+    if (coolingUntil(free, job.provider, now)) {
+      free = await reconcileCoolingAccounts(api, now, { maxAgeMs: manual ? 0 : 15_000, timeoutMs: 3_000 });
+    }
     if (coolingUntil(free, job.provider, now)) {
       return { ok: false, error: "The original account is still out of quota" };
     }
@@ -1210,6 +1263,11 @@ export function createEngine(
       ? null
       : assistantMessages.find((text) => isLimitNotice(text)) ?? null;
     const notice = structured ?? heuristic;
+    const turnSucceeded =
+      event.outcome.kind === "completed" &&
+      !notice &&
+      turn.errors.length === 0 &&
+      (assistantMessages.length > 0 || turn.toolCalls > 0);
 
     if (returning) {
       if (notice && structured) {
@@ -1218,9 +1276,23 @@ export function createEngine(
           const next = recordAccount(current, event.agent.provider, parseResetAt(notice, now), limitScope(notice), now);
           if (next !== current) {
             state.accounts = next;
+            usageCache = null;
             await writeAccounts(next, store?.accounts).catch((error) =>
               console.error("[quota-relay] could not save accounts", codeOf(error)),
             );
+          }
+        });
+      } else if (turnSucceeded && isCooling(await accounts(), event.agent.provider, now)) {
+        await serialize(async () => {
+          const current = await accounts();
+          const next = dropAccount(current, event.agent.provider);
+          if (next !== current) {
+            state.accounts = next;
+            usageCache = null;
+            await writeAccounts(next, store?.accounts).catch((error) =>
+              console.error("[quota-relay] could not save accounts", codeOf(error)),
+            );
+            console.error(`[quota-relay] cleared cooldown for ${event.agent.provider}: turn completed`);
           }
         });
       }
@@ -1232,7 +1304,23 @@ export function createEngine(
       return;
     }
 
-    if (!notice) return;
+    if (!notice) {
+      if (turnSucceeded && isCooling(await accounts(), event.agent.provider, now)) {
+        await serialize(async () => {
+          const current = await accounts();
+          const next = dropAccount(current, event.agent.provider);
+          if (next !== current) {
+            state.accounts = next;
+            usageCache = null;
+            await writeAccounts(next, store?.accounts).catch((error) =>
+              console.error("[quota-relay] could not save accounts", codeOf(error)),
+            );
+            console.error(`[quota-relay] cleared cooldown for ${event.agent.provider}: turn completed`);
+          }
+        });
+      }
+      return;
+    }
 
     const reset = parseResetAt(notice, now);
     const provider = event.agent.provider;
@@ -1245,6 +1333,7 @@ export function createEngine(
         const next = recordAccount(current, provider, reset, limitScope(notice), now);
         if (next !== current) {
           state.accounts = next;
+          usageCache = null;
           await writeAccounts(next, store?.accounts).catch((error) =>
             console.error("[quota-relay] could not save accounts", codeOf(error)),
           );
@@ -1374,7 +1463,12 @@ export function createEngine(
       // A handoff row always deserves a pass: it may need its durable marker backfilled, even when
       // automatic returns are off and it has no replacement id.
       const hasHandoff = schedule.some((job) => job.kind === "handoff");
-      if (!hasResume && !hasHandoff) return;
+      const hasCooling = Object.keys(await accounts()).length > 0;
+      if (!hasResume && !hasHandoff && !hasCooling) return;
+      if (!hasResume && !hasHandoff && hasCooling) {
+        await reconcileCoolingAccounts(api, new Date(), { maxAgeMs: 60_000, timeoutMs: 3_000 });
+        return;
+      }
       const settings = await readSettings();
       if (!settings?.enabled) return;
       // Sent handoffs recorded before the marker existed get it once, so dismissing or pruning the
@@ -1392,9 +1486,7 @@ export function createEngine(
         if (await markHandedOff(api, job.agentId, job.handoffAgentId ?? true)) marked.add(job.agentId);
       }
       const now = new Date();
-      await serialize(async () => {
-        state.accounts = pruneAccounts(await accounts(), now);
-      });
+      await reconcileCoolingAccounts(api, now, { maxAgeMs: 60_000, timeoutMs: 3_000 });
 
       const current = await jobs();
       const perAccount = new Map<string, number>();
@@ -1625,9 +1717,12 @@ export function createEngine(
     return agents;
   }
 
-  async function list(api?: AgentNamesApi): Promise<{ jobs: WaitingJob[]; accounts: Accounts; history: HistoryEntry[] }> {
+  async function list(api?: ListApi): Promise<{ jobs: WaitingJob[]; accounts: Accounts; history: HistoryEntry[] }> {
     const current = await jobs();
-    const live = api ? await liveAgents(api) : new Map<string, LiveAgent>();
+    const [live, currentAccounts] = await Promise.all([
+      api ? liveAgents(api) : Promise.resolve(new Map<string, LiveAgent>()),
+      reconcileCoolingAccounts(api, new Date(), { maxAgeMs: 15_000, timeoutMs: 2_000 }),
+    ]);
     return {
       // The waiting list names the session as Paseo shows it now, not as it was at the stop.
       jobs: current.map((job) => {
@@ -1635,7 +1730,7 @@ export function createEngine(
         // A live session with no name is not a reason to resurrect the old one.
         return { ...job, title: agent ? agent.displayName : job.title, projectName: agent?.projectName ?? null };
       }),
-      accounts: await accounts(),
+      accounts: currentAccounts,
       // History shows the name Paseo uses now, falling back to the name saved with the outcome.
       history: (await history()).map((entry) => {
         const title = live.get(entry.agentId)?.displayName ?? entry.title;
@@ -1728,6 +1823,7 @@ export function createEngine(
           const next = recordAccount(currentAccounts, job.provider, reset, scope, now);
           if (next !== currentAccounts) {
             state.accounts = next;
+            usageCache = null;
             await writeAccounts(next, store?.accounts).catch((error) =>
               console.error("[quota-relay] could not save accounts", codeOf(error)),
             );
@@ -1874,5 +1970,5 @@ export function createEngine(
     return sendReturn(api, job, settings, new Date(), true);
   }
 
-  return { onTurnAfter, tick, list, cancel, resumeNow, returnNow };
+  return { onTurnAfter, tick, list, cancel, resumeNow, returnNow, clearAccount };
 }

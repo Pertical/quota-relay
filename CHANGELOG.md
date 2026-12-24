@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.2
+
+- **Accounts out of quota updates after quota resets early.** Recorded cooldowns are now
+  reconciled against fresh Paseo usage reports (when `list`, `tick`, `handoff`, or `Return` runs)
+  and cleared automatically when a provider completes a real turn without hitting a limit. Each
+  card under **Accounts out of quota** also has a **Clear** button for providers with delayed or
+  absent usage reports.
+
 ## 0.3.1
 
 - **Antigravity quota stops auto-switch and record cooldowns.** Antigravity emits quota stops as a

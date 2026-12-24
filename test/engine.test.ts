@@ -1638,3 +1638,127 @@ test("cancelling a confirm job while readTurn is in flight does not create a rep
   assert.deepEqual(created, []);
   assert.deepEqual(await readJobs(path), []);
 });
+
+test("list reconciles and clears a cooling account when live usage reports a fresh refill", async () => {
+  const path = join(dir, "list-reconcile.json");
+  const updatedAt = new Date(Date.now() - 60_000).toISOString();
+  const resetAt = new Date(Date.now() + 3 * 3_600_000).toISOString();
+  await writeAccounts({ claude: { resetAt, scope: "session", updatedAt } }, `${path}.accounts`);
+
+  const staleUsage = {
+    fetchedAt: updatedAt,
+    providers: [{ providerId: "claude", status: "available", windows: [{ id: "five_hour", label: "5-hour", remainingPct: 100 }] }],
+  };
+  const staleEngine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+  assert.ok((await staleEngine.list(fakeApi({ usage: staleUsage }))).accounts.claude, "stale usage keeps cooldown");
+
+  const freshUsage = {
+    fetchedAt: new Date(Date.now() + 1_000).toISOString(),
+    providers: [{ providerId: "claude", status: "available", windows: [{ id: "five_hour", label: "5-hour", remainingPct: 100 }] }],
+  };
+  const freshEngine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+  assert.deepEqual((await freshEngine.list(fakeApi({ usage: freshUsage }))).accounts, {});
+  const saved = JSON.parse(await (await import("node:fs/promises")).readFile(`${path}.accounts`, "utf8"));
+  assert.deepEqual(saved.accounts, {});
+});
+
+test("onTurnAfter clears cooldown only on real completed turns", async () => {
+  const path = join(dir, "turn-clears-cooldown.json");
+  const resetAt = new Date(Date.now() + 3 * 3_600_000).toISOString();
+  const updatedAt = new Date(Date.now() - 60_000).toISOString();
+  await writeAccounts({ claude: { resetAt, scope: "session", updatedAt } }, `${path}.accounts`);
+  const engine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+  const agent = { id: "agent-clear", provider: "claude", title: "Task", workspaceId: "wks-1", metadata: {} };
+
+  // Trailing [System Error]-only turn must not clear.
+  await engine.onTurnAfter(
+    fakeApi({ entries: [entry({ type: "assistant_message", text: "[System Error] failed earlier" }, "t1")] }),
+    { agent, turnId: "t1", outcome: { kind: "completed" } },
+  );
+  assert.ok((await engine.list()).accounts.claude);
+
+  // Failed turn must not clear.
+  await engine.onTurnAfter(
+    fakeApi({ entries: [entry({ type: "assistant_message", text: "Trying again" }, "t2")] }),
+    { agent, turnId: "t2", outcome: { kind: "failed", error: { message: "network error" } } },
+  );
+  assert.ok((await engine.list()).accounts.claude);
+
+  // Heuristic limit prose must not clear.
+  await engine.onTurnAfter(
+    fakeApi({ entries: [entry({ type: "assistant_message", text: "You've hit your usage limit. Try again in 2 hours." }, "t3")] }),
+    { agent, turnId: "t3", outcome: { kind: "completed" } },
+  );
+  assert.ok((await engine.list()).accounts.claude);
+
+  // Real completed turn with assistant text clears cooldown and persists.
+  await engine.onTurnAfter(
+    fakeApi({ entries: [entry({ type: "assistant_message", text: "Done! Fixed the tests." }, "t4")] }),
+    { agent, turnId: "t4", outcome: { kind: "completed" } },
+  );
+  assert.deepEqual((await engine.list()).accounts, {});
+  const saved = JSON.parse(await (await import("node:fs/promises")).readFile(`${path}.accounts`, "utf8"));
+  assert.deepEqual(saved.accounts, {});
+});
+
+test("clearAccount removes a cooldown and persists it", async () => {
+  const path = join(dir, "clear-account.json");
+  await writeAccounts(
+    {
+      claude: { resetAt: new Date(Date.now() + 3_600_000).toISOString(), scope: "session", updatedAt: new Date().toISOString() },
+    },
+    `${path}.accounts`,
+  );
+  const engine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  assert.equal(await engine.clearAccount("codex"), false);
+  assert.equal(await engine.clearAccount("claude"), true);
+  assert.deepEqual((await engine.list()).accounts, {});
+  const saved = JSON.parse(await (await import("node:fs/promises")).readFile(`${path}.accounts`, "utf8"));
+  assert.deepEqual(saved.accounts, {});
+});
+
+test("handoff reconciles stale cooldown so a refilled account can be chosen", async () => {
+  const path = join(dir, "handoff-reconcile.json");
+  const updatedAt = new Date(Date.now() - 60_000).toISOString();
+  await writeAccounts(
+    { claude: { resetAt: new Date(Date.now() + 3 * 3_600_000).toISOString(), scope: "session", updatedAt } },
+    `${path}.accounts`,
+  );
+  const created: string[] = [];
+  const api = fakeApi({
+    created,
+    usage: {
+      fetchedAt: new Date(Date.now() + 1_000).toISOString(),
+      providers: [{ providerId: "claude", status: "available", windows: [{ id: "five_hour", label: "5-hour", remainingPct: 100 }] }],
+    },
+  });
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "claude, codex" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-hr", provider: "antigravity", title: "Task", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-hr",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  assert.deepEqual(created, ["claude"]);
+});

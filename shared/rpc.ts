@@ -92,6 +92,13 @@ export const returnNowRpc = defineRpc({
   output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
 });
 
+/** Clears a provider's recorded out-of-quota cooldown (for example after a manual quota reset). */
+export const clearAccountRpc = defineRpc({
+  name: "relay.clear-account",
+  input: z.object({ provider: z.string().min(1) }),
+  output: z.object({ ok: z.boolean() }),
+});
+
 /** Checks chain entries against the providers this daemon knows, before a handoff relies on them. */
 export const checkChainRpc = defineRpc({
   name: "relay.check-chain",

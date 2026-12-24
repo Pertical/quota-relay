@@ -14,13 +14,24 @@ export interface AccountState {
 
 export type Accounts = Record<string, AccountState>;
 
-/** Drops cooldowns that have already elapsed. */
+/** Drops cooldowns that have already elapsed. Returns the original object when nothing changed. */
 export function pruneAccounts(accounts: Accounts, now: Date): Accounts {
+  const entries = Object.entries(accounts);
+  let changed = false;
   const next: Accounts = {};
-  for (const [provider, state] of Object.entries(accounts)) {
+  for (const [provider, state] of entries) {
     const at = Date.parse(state.resetAt);
     if (Number.isFinite(at) && at > now.getTime()) next[provider] = state;
+    else changed = true;
   }
+  return changed ? next : accounts;
+}
+
+/** Removes a provider's recorded cooldown. Returns the original object when absent. */
+export function clearAccount(accounts: Accounts, provider: string): Accounts {
+  if (!(provider in accounts)) return accounts;
+  const next = { ...accounts };
+  delete next[provider];
   return next;
 }
 
