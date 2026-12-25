@@ -22,6 +22,7 @@ const settings: Settings = {
   handoffNote: null,
   handoffIncludeLastMessage: false,
   reclaimAfterReset: false,
+  resumeAfterDisconnect: false,
 };
 
 /** A timeline entry exactly as Paseo sends it. */

@@ -33,6 +33,7 @@ const view = (job: WaitingJob) => ({
   returnStoppedAt: job.returnStoppedAt ?? null,
   subagent: job.subagent,
   transient: job.transient,
+  cause: job.cause,
 });
 
 export default function contribute(server: PluginServerContext) {

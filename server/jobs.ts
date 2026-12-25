@@ -46,6 +46,8 @@ export const JobSchema = z.object({
   turnId: z.string().nullable().optional(),
   subagent: z.boolean().optional(),
   transient: z.boolean().optional(),
+  /** Why a resume waits. Absent means a usage limit. */
+  cause: z.enum(["connection"]).optional(),
   scope: z.enum(["session", "weekly", "daily", "model", "unknown"]).optional(),
 });
 

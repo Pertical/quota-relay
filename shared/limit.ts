@@ -75,11 +75,16 @@ export function isSyntheticProviderLimit(provider: string, text: string): boolea
   return false;
 }
 
+/** Billing, credit and context stops: no amount of waiting or retrying clears them. */
+export function neverRenews(text: string): boolean {
+  return NOT_A_LIMIT.some((pattern) => pattern.test(text));
+}
+
 export function isLimitNotice(text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > NOTICE_MAX_CHARS) return false;
   if (QUOTED.test(trimmed)) return false;
-  if (NOT_A_LIMIT.some((pattern) => pattern.test(trimmed))) return false;
+  if (neverRenews(trimmed)) return false;
   return LIMIT_PATTERNS.some((pattern) => pattern.test(trimmed));
 }
 
@@ -97,7 +102,7 @@ export const LIMIT_CODES = new Set([
  * Only this kind is trusted to schedule or hand off without asking.
  */
 export function isStructuredLimit(message: string, code?: string): boolean {
-  if (code && LIMIT_CODES.has(code.toLowerCase())) return !NOT_A_LIMIT.some((pattern) => pattern.test(message));
+  if (code && LIMIT_CODES.has(code.toLowerCase())) return !neverRenews(message);
   return isLimitNotice(message);
 }
 

@@ -23,6 +23,7 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   handoffIncludeLastMessage: false,
   rebalance: false,
   reclaimAfterReset: false,
+  resumeAfterDisconnect: false,
   ...over,
 });
 

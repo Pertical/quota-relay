@@ -24,6 +24,8 @@ export const JobViewSchema = z.object({
   /** Set on confirm rows when the stopped agent is a sub-agent or hit a transient rate limit. */
   subagent: z.boolean().optional(),
   transient: z.boolean().optional(),
+  /** Set when the resume waits out a connection failure instead of a usage limit. */
+  cause: z.enum(["connection"]).optional(),
 });
 
 export type JobView = z.infer<typeof JobViewSchema>;

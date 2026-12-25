@@ -292,6 +292,13 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
             value={values.enabled}
             onValueChange={(enabled) => void save({ enabled })}
           />
+          <SettingsSwitch
+            label="Also resume after a connection failure"
+            hint="When a turn fails because the network dropped, continue the same agent after 1, 3, 10, then 30 minutes. Never switches accounts."
+            value={values.resumeAfterDisconnect}
+            disabled={!values.enabled}
+            onValueChange={(resumeAfterDisconnect) => void save({ resumeAfterDisconnect })}
+          />
         </SettingsCard>
       </SettingsSection>
 

@@ -44,6 +44,11 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
   tries per stop.
 - **Rate-limit blips.** A bare `429 Too Many Requests` with no reset is not a used-up
   subscription. It waits two minutes on the same agent and never switches accounts.
+- **Connection failures.** Off by default. Turn on **Also resume after a connection failure** to
+  continue an agent whose turn failed because the network dropped. It waits about 1, 3, 10, then 30
+  minutes between tries, stays on the same agent, and asks it to check what already finished. The
+  plugin doesn't test the connection; it only waits and tries again. Login, certificate and
+  blocked-region errors are left for you, since a retry can't fix them.
 - **Switch accounts.** A new agent starts in the same workspace on the next account that is not
   out of quota. It gets a short brief: your recent requests, the folder the stopped agent was
   working in, and the files it edited (paths only). It is told to inspect the working tree first.
@@ -74,7 +79,8 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
   The plugin's own files hold no conversation text. The redacted requests from a handoff brief
   are kept in the new agent's Paseo metadata, on your machine, so a further handoff can pass them
   on.
-- **Only reported stops act on their own.** A limit-looking sentence in the agent's own text only
+- **Only reported stops act on their own.** A connection failure counts only when the failed turn
+  itself reports it. A limit-looking sentence in the agent's own text only
   shows a **Confirm** row. Quoted docs or tool output can't send a prompt.
 - **One handoff per stopped agent.** Once a task moves, a later turn on the stopped agent is left
   alone. It cannot be resumed beside the replacement, and its next limit cannot start a second

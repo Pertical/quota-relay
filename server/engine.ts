@@ -2,9 +2,10 @@ import { clearAccount as dropAccount, coolingUntil, isCooling, pruneAccounts, re
 import { briefRequests, candidateTargets, HANDOFF_LEAD, handoffPrompt, parseChain, RETURN_LEAD, returnPrompt, targetSelector, type FallbackTarget } from "../shared/handoff";
 import { appendHistory, readHistory } from "./history";
 import { recentHistory, type HistoryEntry } from "../shared/history";
+import { isConnectionFailure } from "../shared/connection";
 import { isLimitNotice, isStructuredLimit, isSubscriptionLimit, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
 import { hasHeadroom, parseUsage, rankByHeadroom, reconcileAccountsWithUsage, type UsageInfo } from "../shared/usage";
-import { DEFAULT_PROMPT, type Settings } from "../shared/settings";
+import { DEFAULT_PROMPT, RECONNECT_PROMPT, type Settings } from "../shared/settings";
 import { pruneJobs, readJobs, writeJobs, type Job } from "./jobs";
 import { readAccounts, writeAccounts } from "./accounts-store";
 
@@ -165,6 +166,11 @@ const SYSTEM_ERROR_PREFIX = "[System Error]";
 const SEND_BACKOFF_MS = [5, 15, 45].map((minutes) => minutes * 60_000);
 /** How long a transient rate limit (a bare 429 with no reset) waits before the same agent continues. */
 const TRANSIENT_WAIT_MS = 2 * 60_000;
+/**
+ * How long a connection failure waits before each continue. The agent's own client already retried
+ * for a while before it reported the failure, so these cover longer outages. One continue per entry.
+ */
+const RECONNECT_WAIT_MS = [1, 3, 10, 30].map((minutes) => minutes * 60_000);
 /** Agents on one account due at the same reset are spread out by up to this much. */
 const MAX_JITTER_MS = 60_000;
 /** How often a deferred replacement archive is retried while the replacement is busy. */
@@ -238,6 +244,11 @@ function withTimeout<T>(work: Promise<T>, ms: number, label: string): Promise<T>
 }
 
 const backoff = (attempts: number): number => SEND_BACKOFF_MS[Math.min(Math.max(attempts, 1), SEND_BACKOFF_MS.length) - 1];
+/** The wait after `sent` continues for one connection failure. */
+const reconnectWait = (sent: number): number => RECONNECT_WAIT_MS[Math.min(sent, RECONNECT_WAIT_MS.length - 1)];
+
+const maxAttempts = (cause: Job["cause"]): number => (cause === "connection" ? RECONNECT_WAIT_MS.length : MAX_ATTEMPTS);
+const promptFor = (job: Job): string => (job.cause === "connection" ? RECONNECT_PROMPT : DEFAULT_PROMPT);
 
 type HandoffResult =
   | { kind: "ok"; id: string; target: FallbackTarget }
@@ -707,6 +718,7 @@ export function createEngine(
     if (!trimmed) return true;
     return (
       trimmed === DEFAULT_PROMPT ||
+      trimmed === RECONNECT_PROMPT ||
       trimmed.startsWith(HANDOFF_LEAD) ||
       trimmed.startsWith(RETURN_LEAD) ||
       trimmed.startsWith(SYSTEM_ERROR_PREFIX) ||
@@ -1259,7 +1271,11 @@ export function createEngine(
         : null) ??
       turn.errors.find((text) => isLimitNotice(text)) ??
       synthetic;
-    const heuristic = structured
+    // Only the failed turn's own error counts: an error inside a turn that went on was recovered.
+    const disconnected =
+      settings.resumeAfterDisconnect && !structured && failed !== null && isConnectionFailure(failed.message, failed.code);
+    // A stop the provider reported outranks limit-looking prose in the same turn.
+    const heuristic = structured || disconnected
       ? null
       : assistantMessages.find((text) => isLimitNotice(text)) ?? null;
     const notice = structured ?? heuristic;
@@ -1318,6 +1334,9 @@ export function createEngine(
             console.error(`[quota-relay] cleared cooldown for ${event.agent.provider}: turn completed`);
           }
         });
+      }
+      if (disconnected && !(await handedOff(event.agent))) {
+        await scheduleResume(api, event, now, { cause: "connection" });
       }
       return;
     }
@@ -1401,6 +1420,17 @@ export function createEngine(
       if (result !== "failed") return;
     }
 
+    await scheduleResume(api, event, now, { reset, transient });
+  }
+
+  /** Queues the next continue for a reported stop, or gives up once its tries are used. */
+  async function scheduleResume(
+    api: EngineApi,
+    event: TurnEvent,
+    now: Date,
+    stop: { cause: "connection" } | { cause?: undefined; reset: Date | null; transient: boolean },
+  ): Promise<void> {
+    const provider = event.agent.provider;
     await serialize(async () => {
       const current = await jobs();
       // A handoff recorded while this event was reading must not be replaced by a resume row: the
@@ -1408,10 +1438,21 @@ export function createEngine(
       // the same task off a second time.
       if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff")) return;
       const prior = current.find((job) => job.agentId === event.agent.id);
-      const sameStop =
-        prior?.status === "sent" && prior.sentAt !== null && now.getTime() - Date.parse(prior.sentAt) < SAME_STOP_MS;
-      const attempts = sameStop ? prior.attempts : 0;
-      if (attempts >= MAX_ATTEMPTS) {
+      // A limit already waiting for its reset outranks a dropped connection: replacing it would
+      // send into the limit within minutes.
+      if (stop.cause === "connection" && prior?.kind === "resume" && prior.status === "pending" && !prior.cause) return;
+      // Tries are counted per cause, so an unstable network cannot use up a limit's tries.
+      let attempts = 0;
+      if (prior && prior.cause === stop.cause) {
+        if (prior.status === "sent" && prior.sentAt !== null && now.getTime() - Date.parse(prior.sentAt) < SAME_STOP_MS) {
+          attempts = prior.attempts;
+        } else if (stop.cause === "connection" && prior.status === "pending") {
+          // Another turn can fail while a reconnect still waits. With no network a turn can also fail
+          // before its own continue is recorded as sent; count that one, or the tries never run out.
+          attempts = prior.attempts + (sending.has(event.agent.id) ? 1 : 0);
+        }
+      }
+      if (attempts >= maxAttempts(stop.cause)) {
         state.jobs = current.filter((job) => job.agentId !== event.agent.id);
         await saveJobs();
         console.error(`[quota-relay] giving up on ${event.agent.id}`);
@@ -1421,12 +1462,18 @@ export function createEngine(
           title: event.agent.title,
           provider,
           outcome: "gave-up",
-          detail: `${attempts} automatic continues stopped again`,
+          detail:
+            stop.cause === "connection"
+              ? `the connection failed again after ${attempts} continues`
+              : `${attempts} automatic continues stopped again`,
         });
         return;
       }
 
-      const base = await dueWhen(provider, reset, transient, now);
+      const base =
+        stop.cause === "connection"
+          ? new Date(now.getTime() + reconnectWait(attempts))
+          : await dueWhen(provider, stop.reset, stop.transient, now);
       const due = new Date(base.getTime() + jitter());
       const baseline =
         (await api.agents.ref(event.agent.id).refresh().catch(() => null))?.agent?.lastUserMessageAt ?? now.toISOString();
@@ -1445,6 +1492,7 @@ export function createEngine(
           status: "pending",
           sentAt: null,
           returnedAt: null,
+          ...(stop.cause ? { cause: stop.cause } : {}),
         },
       ];
       await saveJobs();
@@ -1503,8 +1551,12 @@ export function createEngine(
           await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
           continue;
         }
-        if (job.attempts >= MAX_ATTEMPTS) {
-          await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: `${MAX_ATTEMPTS} continues already sent`, outcome: "gave-up" });
+        if (job.cause === "connection" && !settings.resumeAfterDisconnect) {
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "resuming after connection failures was turned off" });
+          continue;
+        }
+        if (job.attempts >= maxAttempts(job.cause)) {
+          await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: `${job.attempts} continues already sent`, outcome: "gave-up" });
           continue;
         }
         // A shared reset must not turn into a burst: each account sends at most N per tick.
@@ -1569,7 +1621,7 @@ export function createEngine(
         sending.add(job.agentId);
         try {
           try {
-            await api.agents.ref(job.agentId).send(DEFAULT_PROMPT);
+            await api.agents.ref(job.agentId).send(promptFor(job));
           } catch (error) {
             // A failed send is an attempt too, with a longer wait each time; otherwise every tick
             // would retry a broken provider.
@@ -1584,7 +1636,8 @@ export function createEngine(
               );
               if (!target) return;
               target.attempts += 1;
-              target.dueAt = new Date(Date.now() + backoff(target.attempts)).toISOString();
+              const wait = target.cause === "connection" ? reconnectWait(target.attempts) : backoff(target.attempts);
+              target.dueAt = new Date(Date.now() + wait).toISOString();
               await saveJobs();
             });
             console.error(`[quota-relay] could not continue ${job.agentId}`, codeOf(error));
@@ -1614,7 +1667,7 @@ export function createEngine(
               title: target.title,
               provider: job.provider,
               outcome: "resumed",
-              detail: null,
+              detail: target.cause === "connection" ? "after a connection failure" : null,
             });
           });
           console.error(`[quota-relay] continued ${job.agentId}`);
@@ -1916,7 +1969,7 @@ export function createEngine(
     }
 
     try {
-      await api.agents.ref(agentId).send(DEFAULT_PROMPT);
+      await api.agents.ref(agentId).send(promptFor(job));
     } catch (error) {
       return { ok: false, error: `Could not send (${codeOf(error)})` };
     }

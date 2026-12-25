@@ -19,6 +19,9 @@ It tries up to three times per stop.
 A bare rate limit, such as a 429 with no reset time, is treated as a short blip: the same agent
 continues after two minutes, and the task never moves to another account.
 
+A turn that failed because the network dropped can be continued too, when you turn that on. The same
+agent is tried after about 1, 3, 10, then 30 minutes and asked to check what already finished.
+
 When a task moves, the stopped agent keeps a handoff record until it is dismissed, reclaimed, or
 left untouched for two weeks, plus a marker in its Paseo metadata. A later turn on that agent cannot resume it beside the
 replacement or start a second replacement. When the stopped account has quota again, **Return to
@@ -44,6 +47,8 @@ providers with quota left, or relays that do not report usage, are offered.
 ## Settings
 
 - **Automatic resumes**: the master switch.
+- **Also resume after a connection failure**: continue an agent whose turn failed because the
+  network dropped. Never switches accounts. Off by default.
 - **Switch account instead of waiting**: start a new agent on the next account that is not out of
   quota. This spends that account's tokens.
 - **Accounts**: the order to try, picked from Paseo's providers and models. A provider known to be

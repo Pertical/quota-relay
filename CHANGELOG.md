@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.0
+
+- **Resume after a connection failure.** New setting, off by default. When a turn fails because the
+  network dropped, the same agent is continued after about 1, 3, 10, then 30 minutes, and is asked to
+  check what already finished first. It never switches accounts. Only the error a failed turn
+  reports counts, and login, certificate and blocked-region errors are left for you. Tries are
+  counted separately from usage limits, and a waiting limit reset is never replaced.
+
 ## 0.3.2
 
 - **Accounts out of quota updates after quota resets early.** Recorded cooldowns are now

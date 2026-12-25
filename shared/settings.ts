@@ -32,6 +32,11 @@ const schema = z.object({
    * original account's tokens and archives agents.
    */
   reclaimAfterReset: z.boolean().default(false),
+  /**
+   * Also continue an agent whose turn failed because the connection did. Off by default: it sends
+   * prompts for a reason other than a usage limit.
+   */
+  resumeAfterDisconnect: z.boolean().default(false),
 });
 
 export type Settings = z.output<typeof schema>;
@@ -48,3 +53,9 @@ export const MAX_HOPS_LIMIT = 5;
 export const DEFAULT_PROMPT =
   "Continue the unfinished work from where it stopped. " +
   "Don't redo finished work, interrupt anything still running, or restart what the user canceled.";
+
+/** A dropped response can leave an edit or a command half done, so this one asks for a check first. */
+export const RECONNECT_PROMPT =
+  "The connection failed and cut off your last turn. First check what it already finished, such as " +
+  "edited files and commands that ran. " +
+  DEFAULT_PROMPT;
