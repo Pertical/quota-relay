@@ -102,15 +102,16 @@ export function targetHeadroom(
 }
 
 export interface RankedTargets {
-  /** Accounts to try, best first. */
+  /** Accounts to try, in order. */
   eligible: FallbackTarget[];
   /** Why the others were left out, for the log. */
   skipped: string[];
 }
 
 /**
- * Accounts known to have quota come first, in list order, or most quota first when rebalancing.
- * Accounts nobody reports on follow, unless only confirmed quota is allowed. Spent ones are dropped.
+ * The accounts to try, in list order. Only one known to be out is dropped: when no report covers an
+ * account, it is assumed to have quota and keeps its place. Rebalancing is the one thing that
+ * reorders, putting the most known quota first and accounts without a figure after, in list order.
  */
 export function rankTargets(
   candidates: readonly FallbackTarget[],
@@ -119,22 +120,22 @@ export function rankTargets(
     hostProviders?: ReadonlySet<string> | null;
     now?: Date;
     mostQuotaFirst?: boolean;
-    requireKnown?: boolean;
-    /** The account this task already left. It needs confirmed quota, or the task would bounce back. */
+    /**
+     * The account this task already left because it ran out. It needs a report showing quota again,
+     * or the task would bounce back to it.
+     */
     cameFrom?: string | null;
   } = {},
 ): RankedTargets {
-  const confirmed: Array<{ target: FallbackTarget; left: number | null }> = [];
-  const unknown: FallbackTarget[] = [];
+  const kept: Array<{ target: FallbackTarget; left: number | null }> = [];
   const skipped: string[] = [];
   for (const target of candidates) {
-    const headroom = targetHeadroom(usage, target, options);
-    if (headroom.state === "room") confirmed.push({ target, left: headroom.remainingPct });
-    else if (headroom.state === "spent") skipped.push(`${targetSelector(target)} is out of quota`);
-    else if (options.requireKnown || target.provider === options.cameFrom) skipped.push(`${targetSelector(target)} has unknown usage`);
-    else unknown.push(target);
+    const { state, remainingPct } = targetHeadroom(usage, target, options);
+    if (state === "spent") skipped.push(`${targetSelector(target)} is out of quota`);
+    else if (state === "unknown" && target.provider === options.cameFrom) skipped.push(`${targetSelector(target)} ran out earlier`);
+    else kept.push({ target, left: remainingPct });
   }
-  // Sorting is stable, so equal accounts keep list order. A bare balance has no percentage to compare.
-  if (options.mostQuotaFirst) confirmed.sort((a, b) => (b.left ?? -1) - (a.left ?? -1));
-  return { eligible: [...confirmed.map((entry) => entry.target), ...unknown], skipped };
+  // Sorting is stable, so accounts that compare equal keep list order.
+  if (options.mostQuotaFirst) kept.sort((a, b) => (b.left ?? -1) - (a.left ?? -1));
+  return { eligible: kept.map((entry) => entry.target), skipped };
 }

@@ -4,8 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEngine, type EngineApi, type Settings, type TurnEvent } from "../server/engine";
+import { readHistory } from "../server/history";
 import { readJobs } from "../server/jobs";
-import { handoffPrompt, parseChain, returnPrompt } from "../shared/handoff";
+import { formatChain, handoffPrompt, parseChain, returnPrompt } from "../shared/handoff";
 import { rankTargets, targetHeadroom } from "../shared/headroom";
 import { buildProviderCatalog } from "../shared/providers";
 import { relaySettings } from "../shared/settings";
@@ -92,17 +93,13 @@ test("two logins under one provider count only when they agree", () => {
   assert.equal(reconcileAccountWithUsage(cooldown, parseUsage(reports(80, 80)).get("claude"), now), "keep");
 });
 
-test("confirmed quota comes before list order; unknown usage is last, or left out", () => {
+test("list order is followed exactly, dropping only accounts known to be out", () => {
   const chain = parseChain("copilot/auto, antigravity/claude-opus-5-5, claude, deepseek-harness-native/deepseek-flash");
   const rank = (over: Parameters<typeof rankTargets>[2] = {}) => rankTargets(chain, parseUsage(payload), { hostProviders, now, ...over });
   const names = (over?: Parameters<typeof rankTargets>[2]) => rank(over).eligible.map((target) => target.provider);
-  assert.deepEqual(names(), ["claude", "deepseek-harness-native", "copilot"]);
+  assert.deepEqual(names(), ["copilot", "claude", "deepseek-harness-native"], "unknown usage keeps its place");
   assert.deepEqual(names({ mostQuotaFirst: true }), ["deepseek-harness-native", "claude", "copilot"]);
-  assert.deepEqual(names({ requireKnown: true }), ["claude", "deepseek-harness-native"]);
-  assert.deepEqual(rank({ requireKnown: true }).skipped, [
-    "copilot/auto has unknown usage",
-    "antigravity/claude-opus-5-5 is out of quota",
-  ]);
+  assert.deepEqual(rank().skipped, ["antigravity/claude-opus-5-5 is out of quota"]);
 });
 
 test("the settings picker shows what is left for each model", () => {
@@ -123,7 +120,7 @@ test("the settings picker shows what is left for each model", () => {
 
 async function stop(name: string, over: Partial<Settings>, options: { from?: string; provider?: string; entries?: unknown[] } = {}) {
   const path = join(dir, `${name}.json`);
-  const created: Array<{ provider: string; prompt: string }> = [];
+  const created: Array<{ provider: string; prompt: string; thinkingOptionId?: string }> = [];
   const values: Settings = { ...relaySettings.schema.parse({}), autoSwitch: true, ...over };
   const engine = createEngine(async () => values, { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
   const live = structuredClone(payload);
@@ -144,7 +141,7 @@ async function stop(name: string, over: Partial<Settings>, options: { from?: str
       ref: () => ({
         agents: {
           create: async (opts) => {
-            created.push({ provider: opts.config.provider, prompt: opts.prompt });
+            created.push({ ...opts.config, prompt: opts.prompt });
             return { id: "replacement" };
           },
         },
@@ -163,26 +160,31 @@ async function stop(name: string, over: Partial<Settings>, options: { from?: str
     outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
   };
   await engine.onTurnAfter(api, event);
-  return { created, jobs: await readJobs(path) };
+  return { created, jobs: await readJobs(path), history: await readHistory(`${path}.history`) };
 }
 
 const LIST = "copilot/auto, deepseek-harness-native/deepseek-account/deepseek-flash";
 
-test("a handoff goes to the listed account with quota, not the first one listed", async () => {
-  const { created } = await stop("confirmed", { fallbackChain: LIST });
-  assert.deepEqual(created.map((agent) => agent.provider), ["deepseek-harness-native/deepseek-account/deepseek-flash"]);
+test("an account Paseo has no usage for is assumed to have quota and keeps its place", async () => {
+  const { created } = await stop("assumed", { fallbackChain: LIST });
+  assert.deepEqual(created.map((agent) => agent.provider), ["copilot/auto"]);
 });
 
-test("the task waits for its own reset when no listed account has known quota", async () => {
-  const { created, jobs } = await stop("waits", { fallbackChain: "copilot/auto, antigravity/claude-opus-5-5", requireKnownUsage: true });
+test("an account known to be out is passed over for the next one listed", async () => {
+  const { created } = await stop("passed-over", { fallbackChain: `antigravity/claude-opus-5-5, ${LIST}` });
+  assert.deepEqual(created.map((agent) => agent.provider), ["copilot/auto"]);
+});
+
+test("the task waits for its own reset when every listed account is out", async () => {
+  const { created, jobs } = await stop("waits", { fallbackChain: "antigravity/claude-opus-5-5" });
   assert.deepEqual(created, []);
   assert.equal(jobs[0].kind, "resume");
 });
 
 test("an account Paseo cannot run is skipped", async () => {
-  const entries = HOST.map((provider) => ({ provider, status: provider === "deepseek-harness-native" ? "error" : "ready" }));
+  const entries = HOST.map((provider) => ({ provider, status: provider === "copilot" ? "error" : "ready" }));
   const { created } = await stop("unavailable", { fallbackChain: LIST }, { entries });
-  assert.deepEqual(created.map((agent) => agent.provider), ["copilot/auto"]);
+  assert.deepEqual(created.map((agent) => agent.provider), ["deepseek-harness-native/deepseek-account/deepseek-flash"]);
 });
 
 test("the last account in the list can move the task to an earlier one", async () => {
@@ -214,4 +216,69 @@ test("both briefs name the agent to read", () => {
   assert.match(forward, /Fix it/, "the short brief stays, in case the conversation cannot be read");
   const back = returnPrompt({ replacementProvider: "codex", replacementTitle: "T", files: [], lastAssistant: null, conversationAgentId: "a-2" });
   assert.match(back, /the replacement's conversation.*a-2/);
+});
+
+const FLASH = "deepseek-harness-native/deepseek-account/deepseek-flash";
+const flashEntries = (thinkingOptions?: Array<{ id: string }>) => [
+  { provider: "deepseek-harness-native", status: "ready", models: [{ id: "deepseek-account/deepseek-flash", isDefault: true, thinkingOptions }] },
+];
+
+test("a thinking level is stored with its account, and older lists still read", () => {
+  const chain = `copilot/auto, ${FLASH} (max), claude/claude-opus-5[1m] (high), codex (low)`;
+  assert.deepEqual(parseChain(chain), [
+    { provider: "copilot", model: "auto" },
+    { provider: "deepseek-harness-native", model: "deepseek-account/deepseek-flash", thinking: "max" },
+    { provider: "claude", model: "claude-opus-5[1m]", thinking: "high" },
+    { provider: "codex", model: null, thinking: "low" },
+  ]);
+  assert.equal(formatChain(parseChain(chain)), chain);
+  assert.equal(formatChain(parseChain(LIST)), LIST);
+});
+
+test("the new agent starts at the chosen thinking level", async () => {
+  const { created, history } = await stop("thinking", { fallbackChain: `${FLASH} (max)` }, { entries: flashEntries([{ id: "high" }, { id: "max" }]) });
+  assert.equal(created[0].provider, FLASH, "the level is not part of the model name");
+  assert.equal(created[0].thinkingOptionId, "max");
+  assert.equal(history[0].detail, `${FLASH} (max)`);
+});
+
+test("a default model takes the chosen level too", async () => {
+  const { created } = await stop("thinking-default", { fallbackChain: "deepseek-harness-native (max)" }, { entries: flashEntries([{ id: "max" }]) });
+  assert.equal(created[0].provider, FLASH);
+  assert.equal(created[0].thinkingOptionId, "max");
+});
+
+test("no level, or one the model does not offer, leaves the model's default", async () => {
+  for (const [name, chain, levels] of [
+    ["thinking-none", FLASH, [{ id: "max" }]],
+    ["thinking-gone", `${FLASH} (ultra)`, [{ id: "max" }]],
+    ["thinking-unsupported", `${FLASH} (max)`, undefined],
+  ] as const) {
+    const { created } = await stop(name, { fallbackChain: chain }, { entries: flashEntries(levels ? [...levels] : undefined) });
+    assert.equal(created.length, 1, name);
+    assert.equal("thinkingOptionId" in created[0], false, name);
+  }
+});
+
+test("the picker lists each model's levels and marks its default", () => {
+  const thinkingOptions = [{ id: "low", label: "Low" }, { id: "high", label: "High" }];
+  const [antigravity] = buildProviderCatalog(
+    [
+      {
+        provider: "antigravity",
+        status: "ready",
+        models: [
+          { id: "gemini-4-neon", label: "Neon", thinkingOptions, defaultThinkingOptionId: "high" },
+          { id: "gemini-pro-orchestrator", label: "Orchestrator" },
+        ],
+      },
+    ],
+    new Map(),
+    now,
+  );
+  assert.deepEqual(antigravity.models[0].thinking, [
+    { id: "low", label: "Low", isDefault: false },
+    { id: "high", label: "High", isDefault: true },
+  ]);
+  assert.deepEqual(antigravity.models[1].thinking, []);
 });

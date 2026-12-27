@@ -15,7 +15,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import { formatChain, parseChain, type FallbackTarget } from "../shared/handoff";
-import type { CatalogProvider } from "../shared/providers";
+import type { CatalogModel, CatalogProvider } from "../shared/providers";
 import { checkChainRpc, providerCatalogRpc } from "../shared/rpc";
 import { MAX_HOPS_LIMIT, relaySettings, type Settings } from "../shared/settings";
 
@@ -25,6 +25,9 @@ const HOP_OPTIONS = Array.from({ length: MAX_HOPS_LIMIT + 1 }, (_, hops) => {
     label: hops === 0 ? "No handoffs" : hops === 1 ? "1 handoff" : `${hops} handoffs`,
   };
 });
+
+/** The select's value for "no level chosen". Levels are ids such as `high`, so this cannot be one. */
+const DEFAULT_THINKING = "(default)";
 
 /** Which account row the picker is editing, and which provider step it is on. */
 type Chooser = { index: number | null };
@@ -180,10 +183,40 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     return `${provider?.label ?? row.provider} · ${model}`;
   };
 
+  /** The model a row would run: the one chosen, or the provider's default. */
+  const modelFor = (row: FallbackTarget): CatalogModel | undefined => {
+    const models = byProvider.get(row.provider)?.models ?? [];
+    return row.model ? models.find((entry) => entry.id === row.model) : models.find((entry) => entry.isDefault) ?? models[0];
+  };
+
+  /** The levels to offer for a row, or none when its model has no choice of level. */
+  const thinkingOptions = (row: FallbackTarget): Array<{ value: string; label: string }> => {
+    const levels = modelFor(row)?.thinking ?? [];
+    const unlisted = row.thinking !== undefined && !levels.some((level) => level.id === row.thinking);
+    if (levels.length === 0 && !unlisted) return [];
+    const standard = levels.find((level) => level.isDefault);
+    return [
+      { value: DEFAULT_THINKING, label: standard ? `Default (${standard.label})` : "Default" },
+      ...levels.map((level) => ({ value: level.id, label: level.label })),
+      ...(unlisted && row.thinking ? [{ value: row.thinking, label: `${row.thinking} (not offered)` }] : []),
+    ];
+  };
+
+  const chooseThinking = (index: number, value: string) => {
+    setRows((current) =>
+      current.map((entry, at) => {
+        if (at !== index) return entry;
+        const { thinking: _previous, ...rest } = entry;
+        return value === DEFAULT_THINKING ? rest : { ...rest, thinking: value };
+      }),
+    );
+    setEdited(true);
+  };
+
   const accountHint = (row: FallbackTarget, index: number): string => {
     const provider = byProvider.get(row.provider);
     // A chosen or default model can be metered apart from the rest of its provider.
-    const model = provider?.models.find((entry) => (row.model ? entry.id === row.model : entry.isDefault));
+    const model = modelFor(row);
     const status = !provider ? "not on this host" : provider.available && model ? usageStatus(model) : providerStatus(provider);
     return `Account ${index + 1}${index === 0 ? " · tried first" : ""} · ${status}`;
   };
@@ -237,6 +270,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
         isDefault: false,
         remainingPct: null,
         spent: false,
+        thinking: [],
       });
     }
     return models;
@@ -260,7 +294,10 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
 
   const chooseModel = (provider: string, model: string | null) => {
     if (!chooser) return;
-    const row = { provider, model };
+    const row: FallbackTarget = { provider, model };
+    // Keep the chosen level when the new model offers it too; levels differ from model to model.
+    const level = chooserRow?.thinking;
+    if (level && modelFor(row)?.thinking.some((entry) => entry.id === level)) row.thinking = level;
     setRows((current) =>
       chooser.index === null ? [...current, row] : current.map((entry, index) => (index === chooser.index ? row : entry)),
     );
@@ -359,6 +396,15 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                           </Pressable>
                         </View>
                       </SettingsRow>
+                      {thinkingOptions(row).length > 0 ? (
+                        <SettingsSelect
+                          label="Thinking level"
+                          hint="How much the new agent thinks. Higher levels use more quota."
+                          value={row.thinking ?? DEFAULT_THINKING}
+                          options={thinkingOptions(row)}
+                          onValueChange={(value) => chooseThinking(index, value)}
+                        />
+                      ) : null}
                       {rows.length > 1 ? (
                         <SettingsSelect
                           label="Order"
@@ -384,8 +430,8 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                   label="Accounts"
                   hint={
                     catalogUnavailable
-                      ? "Paseo's provider list is unavailable; enter provider ids manually. Add /model to pick a model."
-                      : "Provider ids in order, comma separated. Add /model to pick a model. Accounts still out of quota are skipped."
+                      ? "Paseo's provider list is unavailable; enter provider ids manually. Add /model to pick a model, and (high) after a space to pick a thinking level."
+                      : "Provider ids in order, comma separated. Add /model to pick a model, and (high) after a space to pick a thinking level. Accounts still out of quota are skipped."
                   }
                   error={edited ? null : chainWarning(check.data)}
                   initialValue={chainDraft ?? values.fallbackChain}
@@ -427,12 +473,6 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                 hint="Sends the original agent a review brief when its account has quota again, then archives the replacement. Off by default: it spends the original account's tokens."
                 value={values.reclaimAfterReset}
                 onValueChange={(reclaimAfterReset) => void save({ reclaimAfterReset })}
-              />
-              <SettingsSwitch
-                label="Only switch to accounts with known quota"
-                hint="Accounts known to have quota are always tried first. Turn this on to never move to one whose usage Paseo can't see."
-                value={values.requireKnownUsage}
-                onValueChange={(requireKnownUsage) => void save({ requireKnownUsage })}
               />
               <SettingsSwitch
                 label="Prefer the account with the most quota left"

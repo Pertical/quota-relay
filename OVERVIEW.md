@@ -52,12 +52,11 @@ providers with quota left, or relays that do not report usage, are offered.
 - **Switch account instead of waiting**: start a new agent on the next account that is not out of
   quota. This spends that account's tokens.
 - **Accounts**: the order to try, picked from Paseo's providers and models. A provider known to be
-  out of quota is not offered; one without usage data stays selectable.
+  out of quota is skipped; one without usage data is assumed to have quota. Each account can have its own
+  thinking level, from the levels its model offers.
 - **Maximum handoffs per task**: how many times one task may move.
 - **Return to the original session after its reset**: send the original session back to review the
   replacement when its account has quota again, then archive the replacement chain. Off by default.
-- **Only switch to accounts with known quota**: never move to an account whose usage Paseo can't see.
-  Off by default; those accounts are tried last.
 - **Prefer the account with the most quota left**: pick by Paseo's usage data instead of list order.
 - **Let the new agent read the stopped agent's conversation**: give the new agent the stopped
   agent's id so it can read the messages in Paseo. Off by default: the new agent may be another

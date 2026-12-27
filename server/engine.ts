@@ -1,5 +1,5 @@
 import { clearAccount as dropAccount, coolingUntil, isCooling, pruneAccounts, recordAccount, type Accounts } from "../shared/accounts";
-import { briefRequests, candidateTargets, HANDOFF_LEAD, handoffPrompt, parseChain, RETURN_LEAD, returnPrompt, targetSelector, type FallbackTarget } from "../shared/handoff";
+import { briefRequests, candidateTargets, formatTarget, HANDOFF_LEAD, handoffPrompt, parseChain, RETURN_LEAD, returnPrompt, targetSelector, type FallbackTarget } from "../shared/handoff";
 import { appendHistory, readHistory } from "./history";
 import { recentHistory, type HistoryEntry } from "../shared/history";
 import { isConnectionFailure } from "../shared/connection";
@@ -44,7 +44,7 @@ export interface EngineApi {
       agents: {
         create(options: {
           idempotencyKey?: string;
-          config: { provider: string };
+          config: { provider: string; thinkingOptionId?: string };
           prompt: string;
           title?: string;
           metadata?: Record<string, unknown>;
@@ -71,6 +71,7 @@ interface SnapshotModelLike {
   id?: unknown;
   isDefault?: unknown;
   isSelectable?: unknown;
+  thinkingOptions?: unknown;
 }
 
 /** The part of the SDK the waiting list needs to read the names and projects Paseo shows. */
@@ -551,6 +552,21 @@ export function createEngine(
   }
 
   /**
+   * Drops a thinking level the model does not offer, so the replacement starts at the model's default
+   * instead of failing to start. A model the list does not describe keeps the level as chosen.
+   */
+  function withThinking(target: FallbackTarget, models: unknown): FallbackTarget {
+    const { thinking, ...rest } = target;
+    if (!thinking || !Array.isArray(models)) return target;
+    const model = models.find((entry: SnapshotModelLike | null) => entry?.id === target.model) as SnapshotModelLike | undefined;
+    if (!model) return target;
+    const levels: unknown[] = Array.isArray(model.thinkingOptions) ? model.thinkingOptions : [];
+    if (levels.some((level) => (level as { id?: unknown } | null)?.id === thinking)) return target;
+    console.error(`[quota-relay] ${targetSelector(target)} has no thinking level "${thinking}"; using its default`);
+    return rest;
+  }
+
+  /**
    * Paseo's agent create requires a `provider/model` selector. A chain entry that names only a
    * provider ("default model") is resolved through the provider snapshot or model list. Hosts in
    * tests that expose no provider catalog keep the historical bare provider value.
@@ -560,16 +576,19 @@ export function createEngine(
     target: FallbackTarget,
     entries: ProviderEntry[] | null,
   ): Promise<FallbackTarget | null> {
-    if (target.model) return target;
+    const listed = entries?.find((entry) => entry?.provider === target.provider)?.models;
+    if (target.model) return withThinking(target, listed);
     const providers = api.providers;
     if (!providers || (typeof providers.snapshot !== "function" && typeof providers.listModels !== "function")) {
       return target;
     }
-    let model = pickModel(entries?.find((entry) => entry?.provider === target.provider)?.models);
+    let models = listed;
+    let model = pickModel(models);
     if (!model && providers.listModels) {
       try {
         const result = await withTimeout(providers.listModels(target.provider), MODEL_LOOKUP_MS, "listModels");
-        model = pickModel(result?.models);
+        models = result?.models;
+        model = pickModel(models);
       } catch (error) {
         console.error(`[quota-relay] could not list models for ${target.provider}`, codeOf(error));
       }
@@ -578,7 +597,7 @@ export function createEngine(
       console.error(`[quota-relay] no model available for ${target.provider}; skipping it`);
       return null;
     }
-    return { provider: target.provider, model };
+    return withThinking({ ...target, model }, models);
   }
 
   /** Paseo's providers on this host, or null when they cannot be read. */
@@ -629,7 +648,6 @@ export function createEngine(
       hostProviders,
       now,
       mostQuotaFirst: settings.rebalance,
-      requireKnown: settings.requireKnownUsage,
       cameFrom: typeof cameFrom === "string" ? cameFrom : null,
     });
     const target = ranked.eligible[0] ?? null;
@@ -662,7 +680,10 @@ export function createEngine(
       created = await api.workspaces.ref(workspaceId).agents.create({
         // A retried hook for the same stop must not start a second replacement.
         idempotencyKey: `quota-relay:${event.agent.id}:${event.turnId ?? now.toISOString()}`,
-        config: { provider: targetSelector(target) },
+        config: {
+          provider: targetSelector(target),
+          ...(target.thinking ? { thinkingOptionId: target.thinking } : {}),
+        },
         prompt,
         title,
         metadata: {
@@ -1217,7 +1238,7 @@ export function createEngine(
             title: event.agent.title,
             provider: event.agent.provider,
             outcome: "handed-off",
-            detail: moved.kind === "ok" ? targetSelector(moved.target) : `${targetSelector(moved.target)} (no id)`,
+            detail: moved.kind === "ok" ? formatTarget(moved.target) : `${formatTarget(moved.target)} (no id)`,
           });
           return true;
         });

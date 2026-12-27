@@ -22,7 +22,6 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   maxHops: 1,
   handoffIncludeLastMessage: false,
   handoffReadConversation: false,
-  requireKnownUsage: false,
   rebalance: false,
   reclaimAfterReset: false,
   resumeAfterDisconnect: false,

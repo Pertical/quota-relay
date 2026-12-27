@@ -22,7 +22,6 @@ const settings: Settings = {
   handoffNote: null,
   handoffIncludeLastMessage: false,
   handoffReadConversation: false,
-  requireKnownUsage: false,
   reclaimAfterReset: false,
   resumeAfterDisconnect: false,
 };

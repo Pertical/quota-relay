@@ -2,12 +2,14 @@
 
 ## 0.5.0
 
-- **Switching checks quota properly.** Listed accounts known to have quota are tried first, and ones
-  that are out, or nearly out (under 5%), are skipped. Accounts Paseo has no usage for come last, or
-  never with the new **Only switch to accounts with known quota**.
+- **Switching checks quota properly.** The list order is followed exactly, skipping accounts known to
+  be out or nearly out (under 5%). An account Paseo has no usage for is assumed to have quota.
 - **Usage is matched to the right account and model.** Providers that meter model lines separately
   are judged by the model that would run, every window that applies counts, and a report named after
   the vendor (`deepseek`) is used for a longer provider id (`deepseek-harness-native`).
+- **Choose a thinking level per account.** Each account in the list has a **Thinking level** with the
+  levels its model offers. The default stays the model's own. If a model no longer offers the chosen
+  level, the new agent starts at the default instead of failing.
 - **The account list wraps around.** The last account can now move a task to an earlier one. A task
   returns to the account it just left only when that account is known to have quota again.
 - **The new agent can read the stopped agent's conversation.** New setting, off by default. The brief

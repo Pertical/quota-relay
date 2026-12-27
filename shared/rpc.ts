@@ -122,6 +122,8 @@ export const CatalogModelSchema = z.object({
   /** Null when no usage report covers this model. */
   remainingPct: z.number().nullable(),
   spent: z.boolean(),
+  /** The thinking levels this model offers; empty when it has none. */
+  thinking: z.array(z.object({ id: z.string(), label: z.string(), isDefault: z.boolean() })),
 });
 
 export const CatalogProviderSchema = z.object({

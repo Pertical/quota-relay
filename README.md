@@ -26,7 +26,7 @@ To move tasks to another account instead of waiting, open **Settings → Quota R
 **Switch account instead of waiting**, and add accounts in the order to try. Each account is
 chosen from Paseo's providers and models. Only providers with quota left, or relays that don't
 report usage, are offered. Each model shows what is left for it, since some providers meter their
-models separately.
+models separately. Each account also has a **Thinking level**, when its model offers a choice.
 
 When a task has moved, its card under **Handed off** has **Return**, **Open** and **Dismiss**.
 **Return** asks the original session to review the replacement's work. Turn on **Return to the
@@ -34,7 +34,8 @@ original session after its reset** to do that automatically when the original ac
 again; the replacement is archived after the original's review turn completes.
 
 If Paseo's provider list can't be read, the same field accepts the text form: provider ids in
-order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
+order, with `/model` to pick a model and a thinking level in parentheses after a space, as in
+`claude-work, codex/gpt-5 (high)`.
 
 ## How it behaves
 
@@ -49,10 +50,10 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
   minutes between tries, stays on the same agent, and asks it to check what already finished. The
   plugin doesn't test the connection; it only waits and tries again. Login, certificate and
   blocked-region errors are left for you, since a retry can't fix them.
-- **Switch accounts.** A new agent starts in the same workspace on the next listed account known to
-  have quota, wrapping around the list. Accounts that are out, or under 5%, are skipped. Accounts
-  Paseo has no usage for are tried last, or never if you turn on **Only switch to accounts with
-  known quota**. If none qualifies, the task waits for its own reset. The new agent gets a short brief: your recent requests, the folder the stopped agent was
+- **Switch accounts.** A new agent starts in the same workspace on the next account in your list,
+  wrapping around at the end. The order is followed exactly; accounts that are out, or under 5%, are
+  skipped, and one Paseo has no usage for is assumed to have quota. If every account is out, the
+  task waits for its own reset. The new agent gets a short brief: your recent requests, the folder the stopped agent was
   working in, and the files it edited (paths only). It is told to inspect the working tree first.
 - **Read the conversation.** Off by default. Turn on **Let the new agent read the stopped agent's
   conversation** to add the stopped agent's id to the brief, with how to read its messages through

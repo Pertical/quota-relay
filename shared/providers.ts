@@ -1,6 +1,13 @@
 import { targetHeadroom } from "./headroom";
 import type { UsageInfo } from "./usage";
 
+/** A thinking level a model offers. Levels differ by model, and some models have none. */
+export interface ThinkingLevel {
+  id: string;
+  label: string;
+  isDefault: boolean;
+}
+
 /** One model Paseo reports for a provider. */
 export interface CatalogModel {
   id: string;
@@ -9,6 +16,7 @@ export interface CatalogModel {
   /** What is left for this model; one provider can meter its models separately. */
   remainingPct: number | null;
   spent: boolean;
+  thinking: ThinkingLevel[];
 }
 
 /** One provider, with what its usage report says about selecting it. */
@@ -28,6 +36,8 @@ export interface SnapshotModel {
   label: string;
   isSelectable?: boolean | null;
   isDefault?: boolean | null;
+  thinkingOptions?: ReadonlyArray<{ id: string; label?: string | null; isDefault?: boolean | null }> | null;
+  defaultThinkingOptionId?: string | null;
 }
 
 export interface SnapshotProvider {
@@ -61,6 +71,11 @@ export function buildProviderCatalog(
         label: model.label.trim() || model.id,
         isDefault: model.isDefault === true,
         ...headroom(model.id),
+        thinking: (model.thinkingOptions ?? []).map((option) => ({
+          id: option.id,
+          label: option.label?.trim() || option.id,
+          isDefault: model.defaultThinkingOptionId ? option.id === model.defaultThinkingOptionId : option.isDefault === true,
+        })),
       }));
     // The provider is as good as its best model: one spent model line does not rule out the rest.
     const known = models.map((model) => model.remainingPct).filter((left): left is number => left !== null);

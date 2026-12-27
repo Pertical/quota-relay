@@ -32,11 +32,6 @@ const schema = z.object({
    */
   handoffReadConversation: z.boolean().default(false),
   /**
-   * Only move a task to an account whose usage report shows quota left. Off by default: many
-   * providers and relays report nothing, and could then never take over.
-   */
-  requireKnownUsage: z.boolean().default(false),
-  /**
    * When the stopped account's window resets, send the original session back to review the
    * replacement's work, then archive the replacement chain. Off by default: it spends the
    * original account's tokens and archives agents.
