@@ -1,10 +1,14 @@
-import { hasHeadroom, type UsageInfo } from "./usage";
+import { targetHeadroom } from "./headroom";
+import type { UsageInfo } from "./usage";
 
 /** One model Paseo reports for a provider. */
 export interface CatalogModel {
   id: string;
   label: string;
   isDefault: boolean;
+  /** What is left for this model; one provider can meter its models separately. */
+  remainingPct: number | null;
+  spent: boolean;
 }
 
 /** One provider, with what its usage report says about selecting it. */
@@ -13,7 +17,7 @@ export interface CatalogProvider {
   label: string;
   available: boolean;
   remainingPct: number | null;
-  /** Known spent: the reported window has no room and has not reset yet. */
+  /** Known spent: no model has room, and nothing has reset yet. */
   spent: boolean;
   models: CatalogModel[];
 }
@@ -37,28 +41,39 @@ export interface SnapshotProvider {
 /**
  * Turns Paseo's provider snapshot and usage report into the options a settings picker can show.
  * Unselectable models are dropped. A provider with unknown usage stays usable; a spent window
- * whose reset passed counts as unknown, since the report is likely stale.
+ * whose reset passed counts as refilled, since the report is likely stale.
  */
 export function buildProviderCatalog(
   entries: readonly SnapshotProvider[],
   usage: Map<string, UsageInfo>,
   now: Date = new Date(),
 ): CatalogProvider[] {
+  const hostProviders = new Set(entries.map((entry) => entry.provider));
   return entries.map((entry) => {
-    const remainingPct = usage.get(entry.provider)?.remainingPct ?? null;
+    const headroom = (model: string | null) => {
+      const { state, remainingPct } = targetHeadroom(usage, { provider: entry.provider, model }, { hostProviders, now });
+      return { remainingPct, spent: state === "spent" };
+    };
+    const models = (entry.models ?? [])
+      .filter((model) => model.isSelectable !== false)
+      .map((model) => ({
+        id: model.id,
+        label: model.label.trim() || model.id,
+        isDefault: model.isDefault === true,
+        ...headroom(model.id),
+      }));
+    // The provider is as good as its best model: one spent model line does not rule out the rest.
+    const known = models.map((model) => model.remainingPct).filter((left): left is number => left !== null);
+    const overall =
+      models.length > 0
+        ? { remainingPct: known.length > 0 ? Math.max(...known) : null, spent: models.every((model) => model.spent) }
+        : headroom(null);
     return {
       provider: entry.provider,
       label: entry.label?.trim() || entry.provider,
       available: entry.status === "ready" && entry.enabled !== false,
-      remainingPct,
-      spent: !hasHeadroom(usage, entry.provider, 1, now),
-      models: (entry.models ?? [])
-        .filter((model) => model.isSelectable !== false)
-        .map((model) => ({
-          id: model.id,
-          label: model.label.trim() || model.id,
-          isDefault: model.isDefault === true,
-        })),
+      ...overall,
+      models,
     };
   });
 }

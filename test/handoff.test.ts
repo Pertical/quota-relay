@@ -14,7 +14,8 @@ test("the next target follows the chain after the provider that ran out", () => 
   const chain = parseChain("claude, codex/gpt-6-astra, deepseek-harness-native/deepseek-flash");
   assert.deepEqual(nextTarget(chain, "claude"), { provider: "codex", model: "gpt-6-astra" });
   assert.deepEqual(nextTarget(chain, "codex"), { provider: "deepseek-harness-native", model: "deepseek-flash" });
-  assert.equal(nextTarget(chain, "deepseek-harness-native"), null);
+  assert.deepEqual(nextTarget(chain, "deepseek-harness-native"), { provider: "claude", model: null }, "the list wraps");
+  assert.equal(nextTarget(parseChain("claude"), "claude"), null);
   assert.deepEqual(nextTarget(chain, "unknown"), { provider: "claude", model: null });
   assert.equal(targetSelector(chain[1]), "codex/gpt-6-astra");
   assert.equal(targetSelector(chain[2]), "deepseek-harness-native/deepseek-flash");

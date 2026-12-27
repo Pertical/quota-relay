@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { hasHeadroom, parseUsage, rankByHeadroom, reconcileAccountsWithUsage } from "../shared/usage";
+import { rankTargets, targetHeadroom } from "../shared/headroom";
+import { parseUsage, reconcileAccountsWithUsage } from "../shared/usage";
 
 const payload = {
   fetchedAt: "2026-11-25T03:00:00.000Z",
@@ -22,13 +23,14 @@ test("usage is read per provider from Paseo's usage sources", () => {
 
 test("the healthiest eligible account wins, unknown usage keeps chain order", () => {
   const usage = parseUsage(payload);
-  const ranked = rankByHeadroom(
+  const { eligible: ranked } = rankTargets(
     [
       { provider: "claude", model: null },
       { provider: "codex", model: null },
       { provider: "unknown", model: null },
     ],
     usage,
+    { mostQuotaFirst: true, now: new Date("2026-11-25T03:00:00.000Z") },
   );
   assert.deepEqual(ranked.map((target) => target.provider), ["codex", "claude", "unknown"]);
 });
@@ -38,7 +40,7 @@ test("with no usage data the chain order is preserved", () => {
     { provider: "claude-work", model: null },
     { provider: "claude-personal", model: null },
   ];
-  assert.deepEqual(rankByHeadroom(chain, new Map()), chain);
+  assert.deepEqual(rankTargets(chain, new Map(), { mostQuotaFirst: true }).eligible, chain);
 });
 
 test("a malformed payload is ignored rather than trusted", () => {
@@ -67,7 +69,7 @@ test("a window with no percentage is unknown usage, not zero taken", () => {
     providers: [{ providerId: "relay", status: "available", windows: [{ id: "summary", label: "Summary", summary: true }] }],
   });
   assert.equal(usage.get("relay")?.remainingPct, null);
-  assert.equal(hasHeadroom(usage, "relay", 1, new Date()), true);
+  assert.equal(targetHeadroom(usage, { provider: "relay", model: null }).state, "unknown");
 });
 
 test("a spent window blocks selection until its reset passes", () => {
@@ -80,12 +82,14 @@ test("a spent window blocks selection until its reset passes", () => {
     ["healthy", { remainingPct: 42, resetsAt: "2026-11-25T05:00:00.000Z" }],
   ]);
 
-  assert.equal(hasHeadroom(usage, "spent", 1, now), false);
-  assert.equal(hasHeadroom(usage, "refilled", 1, now), true, "a passed reset is stale, not spent");
-  assert.equal(hasHeadroom(usage, "empty", 1, now), false, "a zero balance without a reset stays spent");
-  assert.equal(hasHeadroom(usage, "unknown", 1, now), true);
-  assert.equal(hasHeadroom(usage, "healthy", 1, now), true);
-  assert.equal(hasHeadroom(new Map(), "missing", 1, now), true);
+  const state = (reports: Parameters<typeof targetHeadroom>[0], provider: string) =>
+    targetHeadroom(reports, { provider, model: null }, { now }).state;
+  assert.equal(state(usage, "spent"), "spent");
+  assert.equal(state(usage, "refilled"), "room", "a passed reset is stale, not spent");
+  assert.equal(state(usage, "empty"), "spent", "a zero balance without a reset stays spent");
+  assert.equal(state(usage, "unknown"), "unknown");
+  assert.equal(state(usage, "healthy"), "room");
+  assert.equal(state(new Map(), "missing"), "unknown");
 });
 
 test("parseUsage captures provider status, fetchedAt, and window metadata", () => {

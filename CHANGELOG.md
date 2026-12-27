@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.5.0
+
+- **Switching checks quota properly.** Listed accounts known to have quota are tried first, and ones
+  that are out, or nearly out (under 5%), are skipped. Accounts Paseo has no usage for come last, or
+  never with the new **Only switch to accounts with known quota**.
+- **Usage is matched to the right account and model.** Providers that meter model lines separately
+  are judged by the model that would run, every window that applies counts, and a report named after
+  the vendor (`deepseek`) is used for a longer provider id (`deepseek-harness-native`).
+- **The account list wraps around.** The last account can now move a task to an earlier one. A task
+  returns to the account it just left only when that account is known to have quota again.
+- **The new agent can read the stopped agent's conversation.** New setting, off by default. The brief
+  gives the agent's id and how to read it in Paseo. A return brief does the same for the replacement.
+
 ## 0.4.0
 
 - **Resume after a connection failure.** New setting, off by default. When a turn fails because the

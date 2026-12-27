@@ -119,6 +119,9 @@ export const CatalogModelSchema = z.object({
   id: z.string(),
   label: z.string(),
   isDefault: z.boolean(),
+  /** Null when no usage report covers this model. */
+  remainingPct: z.number().nullable(),
+  spent: z.boolean(),
 });
 
 export const CatalogProviderSchema = z.object({

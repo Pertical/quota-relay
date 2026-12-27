@@ -4,7 +4,8 @@ import { appendHistory, readHistory } from "./history";
 import { recentHistory, type HistoryEntry } from "../shared/history";
 import { isConnectionFailure } from "../shared/connection";
 import { isLimitNotice, isStructuredLimit, isSubscriptionLimit, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
-import { hasHeadroom, parseUsage, rankByHeadroom, reconcileAccountsWithUsage, type UsageInfo } from "../shared/usage";
+import { rankTargets } from "../shared/headroom";
+import { parseUsage, reconcileAccountsWithUsage, type UsageInfo } from "../shared/usage";
 import { DEFAULT_PROMPT, RECONNECT_PROMPT, type Settings } from "../shared/settings";
 import { pruneJobs, readJobs, writeJobs, type Job } from "./jobs";
 import { readAccounts, writeAccounts } from "./accounts-store";
@@ -34,7 +35,7 @@ export interface EngineApi {
   providers?: {
     listUsage?(options?: { requestId?: string }): Promise<unknown>;
     snapshot?(options?: { requestId?: string }): Promise<{
-      entries?: Array<{ provider?: unknown; models?: unknown } | null> | null;
+      entries?: ProviderEntry[] | null;
     } | null>;
     listModels?(provider: string, options?: { requestId?: string }): Promise<{ models?: unknown } | null>;
   };
@@ -63,6 +64,8 @@ export interface AgentSnapshot {
   cwd?: string | null;
   metadata?: Record<string, unknown> | null;
 }
+
+type ProviderEntry = { provider?: unknown; models?: unknown; status?: unknown; enabled?: unknown } | null;
 
 interface SnapshotModelLike {
   id?: unknown;
@@ -112,6 +115,8 @@ const MAX_AGENT_TITLE_CHARS = 200;
 /** Lineage keys stored on the agents a handoff creates. */
 export const ORIGIN_KEY = "quota-relay.origin";
 export const HOP_KEY = "quota-relay.hop";
+/** The account the task left when this agent took over. */
+export const FROM_KEY = "quota-relay.from";
 /** The redacted requests a brief carried, so a further hop can pass them on. Stored by Paseo locally. */
 export const REQUESTS_KEY = "quota-relay.requests";
 /**
@@ -134,6 +139,12 @@ const RETURN_SOURCE_USED = "The original session was used since the handoff";
 const RETURN_REPLACEMENT_GONE = "The replacement is gone";
 /** How long a handoff waits on Paseo for a provider's models while it holds the agent's claim. */
 const MODEL_LOOKUP_MS = 5_000;
+/**
+ * How long a handoff waits for usage reports. Paseo answers only once its slowest source has, so the
+ * usual five seconds could leave every account unknown. The whole turn hook gets 30 seconds, which
+ * also has to cover creating the replacement.
+ */
+const HANDOFF_USAGE_MS = 15_000;
 const RETURN_SOURCE_UNKNOWN = "Could not verify whether the original session was used";
 /** How long a due resume may wait on an unreadable timeline before it is dropped. */
 const UNREADABLE_GIVE_UP_MS = 60 * 60_000;
@@ -544,22 +555,17 @@ export function createEngine(
    * provider ("default model") is resolved through the provider snapshot or model list. Hosts in
    * tests that expose no provider catalog keep the historical bare provider value.
    */
-  async function resolveTarget(api: EngineApi, target: FallbackTarget): Promise<FallbackTarget | null> {
+  async function resolveTarget(
+    api: EngineApi,
+    target: FallbackTarget,
+    entries: ProviderEntry[] | null,
+  ): Promise<FallbackTarget | null> {
     if (target.model) return target;
     const providers = api.providers;
     if (!providers || (typeof providers.snapshot !== "function" && typeof providers.listModels !== "function")) {
       return target;
     }
-    let model: string | null = null;
-    if (typeof providers.snapshot === "function") {
-      try {
-        const snapshot = await withTimeout(providers.snapshot({}), MODEL_LOOKUP_MS, "snapshot");
-        const entry = snapshot?.entries?.find((item) => item?.provider === target.provider);
-        model = pickModel(entry?.models);
-      } catch (error) {
-        console.error(`[quota-relay] could not read models for ${target.provider}`, codeOf(error));
-      }
-    }
+    let model = pickModel(entries?.find((entry) => entry?.provider === target.provider)?.models);
     if (!model && providers.listModels) {
       try {
         const result = await withTimeout(providers.listModels(target.provider), MODEL_LOOKUP_MS, "listModels");
@@ -575,6 +581,18 @@ export function createEngine(
     return { provider: target.provider, model };
   }
 
+  /** Paseo's providers on this host, or null when they cannot be read. */
+  async function providerEntries(api: EngineApi): Promise<ProviderEntry[] | null> {
+    if (typeof api.providers?.snapshot !== "function") return null;
+    try {
+      const snapshot = await withTimeout(api.providers.snapshot({}), MODEL_LOOKUP_MS, "snapshot");
+      return snapshot?.entries ?? null;
+    } catch (error) {
+      console.error("[quota-relay] could not read the provider list", codeOf(error));
+      return null;
+    }
+  }
+
   async function handoff(
     api: EngineApi,
     event: TurnEvent,
@@ -584,19 +602,40 @@ export function createEngine(
   ): Promise<HandoffResult> {
     const chain = parseChain(settings.fallbackChain);
     const now = new Date();
-    const usage = (await usageSnapshot(api)) ?? new Map<string, UsageInfo>();
+    const [usage, entries] = await Promise.all([
+      usageSnapshot(api, { timeoutMs: HANDOFF_USAGE_MS }).then((read) => read ?? new Map<string, UsageInfo>()),
+      providerEntries(api),
+    ]);
     const free = await applyAccountReconcile(usage, now);
-    const candidates = candidateTargets(chain, event.agent.provider, {
-      cooling: (provider) => isCooling(free, provider, now),
-    }).filter((target) => hasHeadroom(usage, target.provider, 1, now));
-    // Rebalancing only reorders the eligible accounts; the chain still decides who is eligible.
-    const ranked = settings.rebalance
-      ? rankByHeadroom(candidates, usage)
-      : candidates;
-    let target: FallbackTarget | null = null;
-    for (const candidate of ranked) {
-      target = await resolveTarget(api, candidate);
-      if (target) break;
+    const candidates: FallbackTarget[] = [];
+    const skipped: string[] = [];
+    for (const candidate of candidateTargets(chain, event.agent.provider)) {
+      const entry = entries?.find((item) => item?.provider === candidate.provider);
+      if (isCooling(free, candidate.provider, now)) {
+        skipped.push(`${targetSelector(candidate)} is out of quota`);
+      } else if (entry && (entry.enabled === false || entry.status === "error" || entry.status === "unavailable")) {
+        skipped.push(`${targetSelector(candidate)} is not available`);
+      } else {
+        // The model comes first: one provider can meter its models separately.
+        const resolved = await resolveTarget(api, candidate, entries);
+        if (resolved) candidates.push(resolved);
+      }
+    }
+    const hostProviders = entries
+      ? new Set(entries.flatMap((entry) => (typeof entry?.provider === "string" ? [entry.provider] : [])))
+      : null;
+    const cameFrom = event.agent.metadata?.[FROM_KEY];
+    const ranked = rankTargets(candidates, usage, {
+      hostProviders,
+      now,
+      mostQuotaFirst: settings.rebalance,
+      requireKnown: settings.requireKnownUsage,
+      cameFrom: typeof cameFrom === "string" ? cameFrom : null,
+    });
+    const target = ranked.eligible[0] ?? null;
+    if (!target) {
+      const why = [...skipped, ...ranked.skipped].join("; ") || "no other account is listed";
+      console.error(`[quota-relay] ${event.agent.id} stays on its account: ${why}`);
     }
     const workspaceId = event.agent.workspaceId ?? null;
     if (!target || !api.workspaces || !workspaceId) return { kind: "failed" };
@@ -613,6 +652,7 @@ export function createEngine(
       // Off by default: the replacement may be a different vendor, and assistant text can
       // contain anything the agent read. The brief tells it to inspect the working tree instead.
       lastAssistant: settings.handoffIncludeLastMessage ? turn.assistant.at(-1) ?? null : null,
+      conversationAgentId: settings.handoffReadConversation ? event.agent.id : null,
     });
 
     let created: { id?: unknown } | null = null;
@@ -628,7 +668,7 @@ export function createEngine(
         metadata: {
           [ORIGIN_KEY]: event.agent.id,
           [HOP_KEY]: hop + 1,
-          "quota-relay.from": event.agent.provider,
+          [FROM_KEY]: event.agent.provider,
           // The replacement's own first message is the brief, so the next hop reads the requests here.
           [REQUESTS_KEY]: requests,
         },
@@ -885,6 +925,7 @@ export function createEngine(
       // The same privacy switch as the handoff brief: the replacement may have run on another
       // vendor, and its last message can contain anything it read.
       lastAssistant: settings.handoffIncludeLastMessage ? context.lastAssistant : null,
+      conversationAgentId: settings.handoffReadConversation ? latest.id : null,
     });
 
     // The user may have dismissed the record while the brief was being prepared.

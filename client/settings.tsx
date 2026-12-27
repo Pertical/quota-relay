@@ -38,11 +38,14 @@ function chainWarning(check: { unknown: string[]; unavailable: string[]; checked
   return parts.length > 0 ? parts.join(". ") : null;
 }
 
+function usageStatus(usage: { spent: boolean; remainingPct: number | null }): string {
+  if (usage.spent) return "out of quota";
+  if (usage.remainingPct === null) return "usage unknown";
+  return `${Math.round(usage.remainingPct)}% left`;
+}
+
 function providerStatus(provider: CatalogProvider): string {
-  if (!provider.available) return "unavailable";
-  if (provider.spent) return "out of quota";
-  if (provider.remainingPct === null || provider.remainingPct < 1) return "usage unknown";
-  return `${Math.round(provider.remainingPct)}% left`;
+  return provider.available ? usageStatus(provider) : "unavailable";
 }
 
 function providerHint(provider: CatalogProvider): string {
@@ -179,7 +182,9 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
 
   const accountHint = (row: FallbackTarget, index: number): string => {
     const provider = byProvider.get(row.provider);
-    const status = provider ? providerStatus(provider) : "not on this host";
+    // A chosen or default model can be metered apart from the rest of its provider.
+    const model = provider?.models.find((entry) => (row.model ? entry.id === row.model : entry.isDefault));
+    const status = !provider ? "not on this host" : provider.available && model ? usageStatus(model) : providerStatus(provider);
     return `Account ${index + 1}${index === 0 ? " · tried first" : ""} · ${status}`;
   };
 
@@ -226,7 +231,13 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
       chooserCurrentModel &&
       !models.some((model) => model.id === chooserCurrentModel)
     ) {
-      models.push({ id: chooserCurrentModel, label: `${chooserCurrentModel} (not listed)`, isDefault: false });
+      models.push({
+        id: chooserCurrentModel,
+        label: `${chooserCurrentModel} (not listed)`,
+        isDefault: false,
+        remainingPct: null,
+        spent: false,
+      });
     }
     return models;
   };
@@ -418,10 +429,22 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                 onValueChange={(reclaimAfterReset) => void save({ reclaimAfterReset })}
               />
               <SettingsSwitch
+                label="Only switch to accounts with known quota"
+                hint="Accounts known to have quota are always tried first. Turn this on to never move to one whose usage Paseo can't see."
+                value={values.requireKnownUsage}
+                onValueChange={(requireKnownUsage) => void save({ requireKnownUsage })}
+              />
+              <SettingsSwitch
                 label="Prefer the account with the most quota left"
                 hint="Uses Paseo's usage data to pick among eligible accounts. Accounts without data keep their order."
                 value={values.rebalance}
                 onValueChange={(rebalance) => void save({ rebalance })}
+              />
+              <SettingsSwitch
+                label="Let the new agent read the stopped agent's conversation"
+                hint="Gives it the stopped agent's id so it can read the messages in Paseo. Off by default: the new agent may be another vendor, and nothing in the conversation is redacted."
+                value={values.handoffReadConversation}
+                onValueChange={(handoffReadConversation) => void save({ handoffReadConversation })}
               />
               <SettingsSwitch
                 label="Include the stopped agent's last message"
@@ -461,7 +484,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                       <SettingsAction
                         key={model.id}
                         label={`${model.label}${current && chooserCurrentModel === model.id ? " (current)" : ""}`}
-                        hint={model.isDefault ? "Default model" : model.id}
+                        hint={`${model.isDefault ? "Default model" : model.id} · ${usageStatus(model)}`}
                         actionLabel="Use"
                         onPress={() => chooseModel(provider.provider, model.id)}
                       />
