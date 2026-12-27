@@ -14,6 +14,7 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
+import { useAutosave } from "./autosave";
 import { formatChain, parseChain, type FallbackTarget } from "../shared/handoff";
 import type { CatalogModel, CatalogProvider } from "../shared/providers";
 import { checkChainRpc, providerCatalogRpc } from "../shared/rpc";
@@ -28,6 +29,33 @@ const HOP_OPTIONS = Array.from({ length: MAX_HOPS_LIMIT + 1 }, (_, hops) => {
 
 /** The select's value for "no level chosen". Levels are ids such as `high`, so this cannot be one. */
 const DEFAULT_THINKING = "(default)";
+
+const MAX_CHAIN_CHARS = 400;
+const MAX_NOTE_CHARS = 2000;
+/** How long after the last keystroke a text field saves itself. */
+const TYPING_PAUSE_MS = 800;
+
+/** Text typed but not saved yet. */
+interface Draft {
+  chain?: string;
+  note?: string;
+}
+
+/** The settings a draft would save, or an error for the field that is too long. */
+function draftPatch(draft: Draft): { patch: Partial<Settings>; chainError: string | null; noteError: string | null } {
+  const chain = draft.chain?.trim();
+  const note = draft.note?.trim();
+  const chainError = chain !== undefined && chain.length > MAX_CHAIN_CHARS ? `Not saved: ${MAX_CHAIN_CHARS} characters at most.` : null;
+  const noteError = note !== undefined && note.length > MAX_NOTE_CHARS ? `Not saved: ${MAX_NOTE_CHARS} characters at most.` : null;
+  return {
+    patch: {
+      ...(chain !== undefined && !chainError ? { fallbackChain: chain } : {}),
+      ...(note !== undefined && !noteError ? { handoffNote: note || null } : {}),
+    },
+    chainError,
+    noteError,
+  };
+}
 
 /** Which account row the picker is editing, and which provider step it is on. */
 type Chooser = { index: number | null };
@@ -66,16 +94,16 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   const toast = useToast();
   const chain = useRef<SettingsInputHandle>(null);
   const note = useRef<SettingsInputHandle>(null);
-  const savingRef = useRef(false);
-  const [edited, setEdited] = useState(false);
-  const [rows, setRows] = useState<FallbackTarget[]>([]);
   const [chooser, setChooser] = useState<Chooser | null>(null);
-  const [chainDraft, setChainDraft] = useState<string | null>(null);
-  const [noteDraft, setNoteDraft] = useState<string | null>(null);
+  const [draft, setDraft] = useState<Draft>({});
+  const { pending, change, flush } = useAutosave<Settings>(settings, (ok, changed) => {
+    if (!ok) toast.show("Could not save. Showing the latest saved settings.", { variant: "error" });
+    // A switch shows its own state; the list and the text fields need to say they were saved.
+    else if ("fallbackChain" in changed || "handoffNote" in changed) toast.show("Saved", { variant: "success" });
+  });
 
   const savedChain = settings.status === "ready" ? settings.values.fallbackChain : "";
   const switching = settings.status === "ready" && settings.values.autoSwitch;
-  const revision = settings.status === "ready" ? settings.revision : null;
 
   const check = useQuery({
     queryKey: ["quota-relay", "check-chain", savedChain],
@@ -93,15 +121,39 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   // Reset wipes every setting, so it takes a second tap.
   const [confirmReset, setConfirmReset] = useState(false);
 
-  // Populate the list once settings arrive, and again after a save. Unsaved edits win.
+  // Text fields save once typing pauses, or when the screen closes before that.
+  const unsaved = useRef({ draft, flush });
+  unsaved.current = { draft, flush };
   useEffect(() => {
-    if (settings.status !== "ready" || edited) return;
-    setRows(parseChain(settings.values.fallbackChain));
-    setChainDraft(null);
-    setNoteDraft(null);
-    chain.current?.replaceText(settings.values.fallbackChain);
-    note.current?.replaceText(settings.values.handoffNote ?? "");
-  }, [settings.status, revision, edited]);
+    if (draft.chain === undefined && draft.note === undefined) return;
+    const { patch, chainError, noteError } = draftPatch(draft);
+    if (Object.keys(patch).length === 0) return;
+    const timer = setTimeout(() => {
+      change(patch);
+      // Text that is too long stays a draft, so it is not lost while it is shortened.
+      setDraft((current) => ({
+        ...(current.chain !== undefined && (chainError || current.chain !== draft.chain) ? { chain: current.chain } : {}),
+        ...(current.note !== undefined && (noteError || current.note !== draft.note) ? { note: current.note } : {}),
+      }));
+    }, TYPING_PAUSE_MS);
+    return () => clearTimeout(timer);
+  }, [draft]);
+  useEffect(
+    () => () => {
+      const { patch } = draftPatch(unsaved.current.draft);
+      if (Object.keys(patch).length > 0) unsaved.current.flush(patch);
+    },
+    [],
+  );
+
+  // Show a value saved elsewhere, but never replace text that is being typed.
+  const shown = settings.status === "ready" ? { ...settings.values, ...pending } : null;
+  const shownChain = shown?.fallbackChain ?? "";
+  const shownNote = shown?.handoffNote ?? "";
+  useEffect(() => {
+    if (draft.chain === undefined && chain.current && chain.current.getText().trim() !== shownChain) chain.current.replaceText(shownChain);
+    if (draft.note === undefined && note.current && note.current.getText().trim() !== shownNote) note.current.replaceText(shownNote);
+  }, [shownChain, shownNote, draft]);
 
   if (settings.status !== "ready") {
     return (
@@ -130,7 +182,9 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     );
   }
 
-  const values = settings.values;
+  const values: Settings = { ...settings.values, ...pending };
+  const rows = parseChain(values.fallbackChain);
+  const draftErrors = draftPatch(draft);
   const buttonStyle = {
     paddingVertical: 6,
     paddingHorizontal: 10,
@@ -139,22 +193,13 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   };
   const buttonText = { color: theme.colors.foreground, fontSize: 13 };
   const removeText = { color: theme.colors.statusDanger, fontSize: 13 };
-  const save = async (patch: Partial<Settings>): Promise<boolean> => {
-    if (savingRef.current) {
-      toast.show("Please wait for the previous save to finish.", { variant: "info" });
-      return false;
+  const saveRows = (next: FallbackTarget[]) => {
+    const fallbackChain = formatChain(next);
+    if (fallbackChain.length > MAX_CHAIN_CHARS) {
+      toast.show(`The accounts list is too long (${MAX_CHAIN_CHARS} characters max).`, { variant: "error" });
+      return;
     }
-    savingRef.current = true;
-    try {
-      const ok = await settings.save({ ...values, ...patch }, settings.revision);
-      if (!ok) {
-        await settings.reload().catch(() => undefined);
-        toast.show("Could not save. Reloaded the latest settings; try again.", { variant: "error" });
-      }
-      return ok;
-    } finally {
-      savingRef.current = false;
-    }
+    change({ fallbackChain });
   };
 
   const providers = catalog.data?.providers ?? [];
@@ -203,14 +248,13 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   };
 
   const chooseThinking = (index: number, value: string) => {
-    setRows((current) =>
-      current.map((entry, at) => {
+    saveRows(
+      rows.map((entry, at) => {
         if (at !== index) return entry;
         const { thinking: _previous, ...rest } = entry;
         return value === DEFAULT_THINKING ? rest : { ...rest, thinking: value };
       }),
     );
-    setEdited(true);
   };
 
   const accountHint = (row: FallbackTarget, index: number): string => {
@@ -276,20 +320,14 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     return models;
   };
 
-  const removeRow = (index: number) => {
-    setRows((current) => current.filter((_, at) => at !== index));
-    setEdited(true);
-  };
+  const removeRow = (index: number) => saveRows(rows.filter((_, at) => at !== index));
 
   const moveRow = (from: number, to: number) => {
     if (to < 0 || to >= rows.length || from === to) return;
-    setRows((current) => {
-      const next = [...current];
-      const [item] = next.splice(from, 1);
-      next.splice(to, 0, item);
-      return next;
-    });
-    setEdited(true);
+    const next = [...rows];
+    const [item] = next.splice(from, 1);
+    next.splice(to, 0, item);
+    saveRows(next);
   };
 
   const chooseModel = (provider: string, model: string | null) => {
@@ -298,36 +336,8 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     // Keep the chosen level when the new model offers it too; levels differ from model to model.
     const level = chooserRow?.thinking;
     if (level && modelFor(row)?.thinking.some((entry) => entry.id === level)) row.thinking = level;
-    setRows((current) =>
-      chooser.index === null ? [...current, row] : current.map((entry, index) => (index === chooser.index ? row : entry)),
-    );
-    setEdited(true);
+    saveRows(chooser.index === null ? [...rows, row] : rows.map((entry, index) => (index === chooser.index ? row : entry)));
     setChooser(null);
-  };
-
-  const saveText = async () => {
-    const noteText = (note.current?.getText() ?? noteDraft ?? "").trim();
-    const fallbackChain = pickerReady
-      ? formatChain(rows.filter((row) => row.provider.length > 0))
-      : chain.current?.getText().trim() ?? chainDraft?.trim() ?? values.fallbackChain;
-    if (fallbackChain.length > 400) {
-      toast.show("The accounts list is too long (400 characters max).", { variant: "error" });
-      return;
-    }
-    if (noteText.length > 2000) {
-      toast.show("Extra instructions are too long (2000 characters max).", { variant: "error" });
-      return;
-    }
-    const ok = await save({
-      fallbackChain,
-      handoffNote: noteText.length > 0 ? noteText : null,
-    });
-    if (ok) {
-      setEdited(false);
-      setChainDraft(null);
-      setNoteDraft(null);
-      toast.show("Saved", { variant: "success" });
-    }
   };
 
   return (
@@ -338,14 +348,14 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
             label="Automatic resumes"
             hint="When an agent stops at a usage limit, continue it once the limit resets."
             value={values.enabled}
-            onValueChange={(enabled) => void save({ enabled })}
+            onValueChange={(enabled) => change({ enabled })}
           />
           <SettingsSwitch
             label="Also resume after a connection failure"
             hint="When a turn fails because the network dropped, continue the same agent after 1, 3, 10, then 30 minutes. Never switches accounts."
             value={values.resumeAfterDisconnect}
             disabled={!values.enabled}
-            onValueChange={(resumeAfterDisconnect) => void save({ resumeAfterDisconnect })}
+            onValueChange={(resumeAfterDisconnect) => change({ resumeAfterDisconnect })}
           />
         </SettingsCard>
       </SettingsSection>
@@ -360,7 +370,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
             hint="Spends the other account's tokens. Short rate-limit blips never switch."
             value={values.autoSwitch}
             disabled={!values.enabled}
-            onValueChange={(autoSwitch) => void save({ autoSwitch })}
+            onValueChange={(autoSwitch) => change({ autoSwitch })}
           />
           {values.autoSwitch ? (
             <>
@@ -433,64 +443,55 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                       ? "Paseo's provider list is unavailable; enter provider ids manually. Add /model to pick a model, and (high) after a space to pick a thinking level."
                       : "Provider ids in order, comma separated. Add /model to pick a model, and (high) after a space to pick a thinking level. Accounts still out of quota are skipped."
                   }
-                  error={edited ? null : chainWarning(check.data)}
-                  initialValue={chainDraft ?? values.fallbackChain}
+                  error={draftErrors.chainError ?? (draft.chain === undefined ? chainWarning(check.data) : null)}
+                  initialValue={draft.chain ?? values.fallbackChain}
                   placeholder="claude-work, claude-personal, codex"
                   onChangeText={(text) => {
-                    if (!edited && text === values.fallbackChain) return;
-                    setChainDraft(text);
-                    setEdited(true);
+                    setDraft(({ chain: _previous, ...rest }) => (text.trim() === values.fallbackChain ? rest : { ...rest, chain: text }));
                   }}
                 />
               )}
               <SettingsInput
                 ref={note}
                 label="Extra instructions"
-                hint="Optional. Added to every handoff brief."
-                initialValue={noteDraft ?? values.handoffNote ?? ""}
+                hint="Optional. Added to every handoff brief. Saves when you stop typing."
+                error={draftErrors.noteError}
+                initialValue={draft.note ?? values.handoffNote ?? ""}
                 placeholder="Keep the existing API shape."
                 onChangeText={(text) => {
-                  if (!edited && text === (values.handoffNote ?? "")) return;
-                  setNoteDraft(text);
-                  setEdited(true);
+                  setDraft(({ note: _previous, ...rest }) => (text.trim() === (values.handoffNote ?? "") ? rest : { ...rest, note: text }));
                 }}
-              />
-              <SettingsAction
-                label={edited ? "Unsaved changes" : "Accounts and instructions"}
-                actionLabel="Save"
-                disabled={!edited}
-                onPress={() => void saveText()}
               />
               <SettingsSelect
                 label="Maximum handoffs per task"
                 hint="How many times one task may move to another account."
                 value={String(values.maxHops)}
                 options={HOP_OPTIONS}
-                onValueChange={(value) => void save({ maxHops: Number(value) })}
+                onValueChange={(value) => change({ maxHops: Number(value) })}
               />
               <SettingsSwitch
                 label="Return to the original session after its reset"
                 hint="Sends the original agent a review brief when its account has quota again, then archives the replacement. Off by default: it spends the original account's tokens."
                 value={values.reclaimAfterReset}
-                onValueChange={(reclaimAfterReset) => void save({ reclaimAfterReset })}
+                onValueChange={(reclaimAfterReset) => change({ reclaimAfterReset })}
               />
               <SettingsSwitch
                 label="Prefer the account with the most quota left"
                 hint="Uses Paseo's usage data to pick among eligible accounts. Accounts without data keep their order."
                 value={values.rebalance}
-                onValueChange={(rebalance) => void save({ rebalance })}
+                onValueChange={(rebalance) => change({ rebalance })}
               />
               <SettingsSwitch
                 label="Let the new agent read the stopped agent's conversation"
                 hint="Gives it the stopped agent's id so it can read the messages in Paseo. Off by default: the new agent may be another vendor, and nothing in the conversation is redacted."
                 value={values.handoffReadConversation}
-                onValueChange={(handoffReadConversation) => void save({ handoffReadConversation })}
+                onValueChange={(handoffReadConversation) => change({ handoffReadConversation })}
               />
               <SettingsSwitch
                 label="Include the stopped agent's last message"
                 hint="Off by default. The new agent may be another vendor, and that message can contain anything the agent read."
                 value={values.handoffIncludeLastMessage}
-                onValueChange={(handoffIncludeLastMessage) => void save({ handoffIncludeLastMessage })}
+                onValueChange={(handoffIncludeLastMessage) => change({ handoffIncludeLastMessage })}
               />
             </>
           ) : null}

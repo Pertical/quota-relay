@@ -7,6 +7,9 @@
 - **Usage is matched to the right account and model.** Providers that meter model lines separately
   are judged by the model that would run, every window that applies counts, and a report named after
   the vendor (`deepseek`) is used for a longer provider id (`deepseek-harness-native`).
+- **No more Save button.** Adding, removing, reordering or changing an account saves at once, like the
+  switches. Extra instructions save when you stop typing or leave the screen. Before, account changes
+  were dropped without a warning unless you found **Save** further down.
 - **Choose a thinking level per account.** Each account in the list has a **Thinking level** with the
   levels its model offers. The default stays the model's own. If a model no longer offers the chosen
   level, the new agent starts at the default instead of failing.
