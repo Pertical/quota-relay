@@ -3,7 +3,7 @@ import { briefRequests, candidateTargets, formatTarget, HANDOFF_LEAD, handoffPro
 import { appendHistory, readHistory } from "./history";
 import { recentHistory, type HistoryEntry } from "../shared/history";
 import { isConnectionFailure } from "../shared/connection";
-import { isLimitNotice, isStructuredLimit, isSubscriptionLimit, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
+import { coversWholeAccount, isLimitNotice, isStructuredLimit, isSubscriptionLimit, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
 import { rankTargets } from "../shared/headroom";
 import { parseUsage, reconcileAccountsWithUsage, type UsageInfo } from "../shared/usage";
 import { DEFAULT_PROMPT, RECONNECT_PROMPT, type Settings } from "../shared/settings";
@@ -224,6 +224,8 @@ interface TurnContext {
   errors: string[];
   toolCalls: number;
   reasoning: number;
+  /** The assistant message the turn ended on; null when anything else came after it. */
+  ending: string | null;
 }
 
 interface TimelineItem {
@@ -472,8 +474,9 @@ export function createEngine(
 
   /** The turn's own items. Reads one whole turn and keeps it only when it is this turn. */
   async function readTurn(api: EngineApi, agentId: string, turnId: string | null): Promise<TurnContext> {
-    const context: TurnContext = { user: [], assistant: [], errors: [], toolCalls: 0, reasoning: 0 };
+    const context: TurnContext = { user: [], assistant: [], errors: [], toolCalls: 0, reasoning: 0, ending: null };
     if (!turnId) return context;
+    let introduced = false;
     try {
       const page = await api.agents.ref(agentId).timeline.refetch({ direction: "tail", limit: 1, wholeTurns: true });
       for (const entry of page?.entries ?? []) {
@@ -481,8 +484,22 @@ export function createEngine(
         if (!item) continue;
         // Older payloads omit turnId; a payload that names another turn is stale and skipped.
         if (typeof item.turnId === "string" && item.turnId !== turnId) continue;
-        if (item.type === "assistant_message" && typeof item.text === "string") context.assistant.push(item.text);
-        else if (item.type === "user_message" && typeof item.text === "string") context.user.push(item.text);
+        if (item.type === "assistant_message" && typeof item.text === "string") {
+          const text = item.text.trim();
+          if (text && !item.text.startsWith(SYSTEM_ERROR_PREFIX)) {
+            // "The log printed this error:" introduces a quote, not a stop.
+            context.ending = introduced ? null : text;
+            introduced = text.endsWith(":");
+          }
+          context.assistant.push(item.text);
+          continue;
+        }
+        // Todo lists and plugin rows are bookkeeping; anything else means the turn went on.
+        if (["user_message", "error", "tool_call", "reasoning"].includes(String(item.type))) {
+          context.ending = null;
+          introduced = false;
+        }
+        if (item.type === "user_message" && typeof item.text === "string") context.user.push(item.text);
         else if (item.type === "error" && typeof item.message === "string") context.errors.push(item.message);
         else if (item.type === "tool_call") context.toolCalls += 1;
         else if (item.type === "reasoning" && typeof item.text === "string" && item.text.trim().length > 0) {
@@ -1366,8 +1383,8 @@ export function createEngine(
     // Only a stop the provider itself reported may act unattended. Prose from the assistant is a
     // proposal, queued for the user instead: a repo file or a tool result the agent quoted must
     // not be able to send prompts or start agents on another vendor. Known provider-synthetic
-    // notices emitted as normal replies qualify only when they are the turn's sole message with
-    // no tool calls or reasoning.
+    // notices emitted as normal replies qualify only when the turn ended on one: a limit usually
+    // lands in the middle of work, and a notice the agent worked on past was not this turn's stop.
     // Paseo echoes every failed turn into the timeline as `[System Error] …`, with no turnId, so a
     // turn that ends right after (a queued background-task notification) reads that echo as its
     // own. The failed turn already reported the stop; the echo is not new prose.
@@ -1375,12 +1392,7 @@ export function createEngine(
       (text) => !text.startsWith(SYSTEM_ERROR_PREFIX) && text.trim().length > 0,
     );
     const synthetic =
-      turn.toolCalls === 0 &&
-      turn.reasoning === 0 &&
-      assistantMessages.length === 1 &&
-      isSyntheticProviderLimit(event.agent.provider, assistantMessages[0])
-        ? assistantMessages[0].trim()
-        : null;
+      turn.ending !== null && isSyntheticProviderLimit(event.agent.provider, turn.ending) ? turn.ending : null;
     const structured =
       (failed && isStructuredLimit(failed.message, failed.code)
         ? failed.message.trim() || failed.code || "limit reached"
@@ -1410,7 +1422,7 @@ export function createEngine(
     }
 
     if (returning) {
-      if (notice && structured) {
+      if (notice && structured && coversWholeAccount(event.agent.provider, limitScope(notice))) {
         await serialize(async () => {
           const current = await accounts();
           const next = recordAccount(current, event.agent.provider, parseResetAt(notice, now), limitScope(notice), now);
@@ -1472,7 +1484,7 @@ export function createEngine(
     const hop = Number(event.agent.metadata?.[HOP_KEY] ?? 0);
 
     // A cooldown inferred from prose could park an account for hours; only a reported stop counts.
-    if (structured) {
+    if (structured && coversWholeAccount(provider, limitScope(notice))) {
       await serialize(async () => {
         const current = await accounts();
         const next = recordAccount(current, provider, reset, limitScope(notice), now);
@@ -1935,8 +1947,19 @@ export function createEngine(
         return job.kind === "handoff";
       });
       const changed = next.length !== current.length;
+      const unsent = current.find((job) => !next.includes(job) && job.kind !== "handoff" && job.status === "pending");
       state.jobs = next;
       if (changed) await saveJobs();
+      if (unsent) {
+        await record({
+          at: new Date().toISOString(),
+          agentId,
+          title: unsent.title,
+          provider: unsent.provider,
+          outcome: "cancelled",
+          detail: "you cancelled it",
+        });
+      }
       return changed;
     });
   }
@@ -1996,7 +2019,7 @@ export function createEngine(
       if (canMove && snapshot.status === "running") {
         return { ok: false, error: "The agent is running" };
       }
-      if (reset) {
+      if (reset && coversWholeAccount(job.provider, scope)) {
         await serialize(async () => {
           const list = await jobs();
           const stillConfirm = list.some(

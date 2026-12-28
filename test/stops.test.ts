@@ -4,7 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEngine, HANDED_OFF_KEY, type EngineApi, type Settings, type TurnEvent } from "../server/engine";
+import { readAccounts } from "../server/accounts-store";
+import { readHistory } from "../server/history";
 import { readJobs, writeJobs, type Job } from "../server/jobs";
+import { isSyntheticProviderLimit } from "../shared/limit";
 import { relaySettings } from "../shared/settings";
 
 const dir = mkdtempSync(join(tmpdir(), "quota-relay-stops-"));
@@ -21,14 +24,14 @@ const limitIn = (minutes: number) => `You've hit your usage limit. Try again in 
 
 async function stop(
   name: string,
-  options: { entries?: unknown[]; minutes?: number; jobs?: Job[]; metadata?: Record<string, unknown>; replacement?: string } = {},
+  options: { entries?: unknown[]; minutes?: number; jobs?: Job[]; metadata?: Record<string, unknown>; replacement?: string; provider?: string; completed?: boolean; autoSwitch?: boolean } = {},
 ) {
   const path = join(dir, `${name}.json`);
   if (options.jobs) await writeJobs(options.jobs, path);
   const created: string[] = [];
   const archived: string[] = [];
   const sent: string[] = [];
-  const values: Settings = { ...relaySettings.schema.parse({}), autoSwitch: true, fallbackChain: "copilot/auto" };
+  const values: Settings = { ...relaySettings.schema.parse({}), autoSwitch: options.autoSwitch ?? true, fallbackChain: "copilot/auto" };
   const entries = options.entries ?? [];
   const api: EngineApi = {
     agents: {
@@ -56,12 +59,13 @@ async function stop(
     },
   } as unknown as EngineApi;
   const event: TurnEvent = {
-    agent: { id: "agent-a", provider: "claude", title: "Task", workspaceId: "wks", metadata: options.metadata ?? {} },
+    agent: { id: "agent-a", provider: options.provider ?? "claude", title: "Task", workspaceId: "wks", metadata: options.metadata ?? {} },
     turnId: TURN,
-    outcome: { kind: "failed", error: { message: limitIn(options.minutes ?? 180) } },
+    outcome: options.completed ? { kind: "completed" } : { kind: "failed", error: { message: limitIn(options.minutes ?? 180) } },
   };
-  await createEngine(async () => values, { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` }).onTurnAfter(api, event);
-  return { created, archived, sent, jobs: await readJobs(path) };
+  const engine = createEngine(async () => values, { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
+  await engine.onTurnAfter(api, event);
+  return { created, archived, sent, engine, path, jobs: await readJobs(path), accounts: await readAccounts(`${path}.accounts`) };
 }
 
 test("requests older than one long turn still reach the new agent", async () => {
@@ -132,4 +136,55 @@ test("a replacement that is still working is never archived by a stopped review"
   const { created, archived, jobs } = await stop("review-busy", { jobs: [returned()], metadata, replacement: "running", entries: [work(TURN)] });
   assert.deepEqual([created, archived], [[], []]);
   assert.equal(jobs[0].handoffAgentId, "agent-b");
+});
+
+const THIRD_PARTY =
+  "\n⚠ 5-hour third-party usage limit reached. Switch to Gemini models or wait for your limit to reset. Resets in 4h42m7s.\n";
+const INDIVIDUAL = "⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 1h35m37s.";
+const said = (text: string) => entry({ type: "assistant_message", text }, TURN);
+
+test("an Antigravity limit in the middle of work is acted on", async () => {
+  for (const [name, notice] of [["third-party", THIRD_PARTY], ["individual", INDIVIDUAL]] as const) {
+    const entries = [user("Build the scene."), entry({ type: "reasoning", text: "Next, the edit." }, TURN), said("Now a smoke test."), work(TURN), said(notice), entry({ type: "todo", items: [] }, TURN)];
+    const moved = await stop(`mid-${name}`, { provider: "antigravity", completed: true, entries });
+    assert.equal(moved.created.length, 1, name);
+    const waits = await stop(`mid-wait-${name}`, { provider: "antigravity", completed: true, entries, autoSwitch: false });
+    assert.equal(waits.jobs[0].kind, "resume", name);
+    assert.ok(Date.parse(waits.jobs[0].dueAt) - Date.now() > 3_600_000, "waits for the stated reset");
+  }
+});
+
+test("an Antigravity limit on Claude and GPT models leaves its Gemini models available", async () => {
+  const third = await stop("park-third", { provider: "antigravity", completed: true, entries: [work(TURN), said(THIRD_PARTY)] });
+  assert.equal(third.accounts.antigravity, undefined);
+  const whole = await stop("park-whole", { provider: "antigravity", completed: true, entries: [work(TURN), said(INDIVIDUAL)] });
+  assert.ok(whole.accounts.antigravity);
+});
+
+test("a quoted Antigravity notice, or one the agent worked past, starts nothing", async () => {
+  const quoted = await stop("quoted", { provider: "antigravity", completed: true, entries: [work(TURN), said("The log printed this error:"), said(THIRD_PARTY)] });
+  const past = await stop("past", { provider: "antigravity", completed: true, entries: [said(THIRD_PARTY), work(TURN)] });
+  for (const { created, jobs, accounts } of [quoted, past]) {
+    assert.deepEqual(created, []);
+    assert.equal(jobs[0].kind, "confirm");
+    assert.deepEqual(accounts, {});
+  }
+});
+
+test("Antigravity window notices are matched whole", () => {
+  assert.equal(isSyntheticProviderLimit("antigravity", THIRD_PARTY), true);
+  assert.equal(isSyntheticProviderLimit("antigravity", "5-hour usage limit reached"), true);
+  assert.equal(isSyntheticProviderLimit("claude", THIRD_PARTY), false);
+  assert.equal(isSyntheticProviderLimit("antigravity", `${THIRD_PARTY}I will switch models.`), false);
+  assert.equal(isSyntheticProviderLimit("antigravity", `It said: ${THIRD_PARTY}`), false);
+});
+
+test("a task the user cancels stays in recent activity", async () => {
+  const { engine, path } = await stop("cancelled", { minutes: 3 });
+  assert.equal(await engine.cancel("agent-a", "resume"), true);
+  assert.deepEqual(await readJobs(path), []);
+  const [row] = await readHistory(`${path}.history`);
+  assert.deepEqual([row.outcome, row.detail, row.agentId], ["cancelled", "you cancelled it", "agent-a"]);
+  assert.equal(await engine.cancel("agent-a", "resume"), false);
+  assert.equal((await readHistory(`${path}.history`)).length, 1, "nothing left to cancel, nothing recorded");
 });

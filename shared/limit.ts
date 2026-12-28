@@ -59,20 +59,31 @@ const ANTIGRAVITY_QUOTA_NOTICE = new RegExp(
   `^(?:⚠\\uFE0F?\\s*)?Individual quota reached\\. Please upgrade your subscription to increase your limits\\.(?:\\s*Resets in\\s+${DURATION_TOKEN}(?:[,\\s]*${DURATION_TOKEN})*)?\\.?$`,
   "i",
 );
+const ANTIGRAVITY_WINDOW_NOTICE = new RegExp(
+  `^(?:⚠\\uFE0F?\\s*)?(?:5-hour|weekly) (?:third-party )?usage limit reached\\.?(?:\\s*Switch to [a-z0-9 .-]{1,40} models or wait for your limit to reset\\.)?(?:\\s*Resets in\\s+${DURATION_TOKEN}(?:[,\\s]*${DURATION_TOKEN})*)?\\.?$`,
+  "i",
+);
 
 /**
  * Provider-synthetic quota notices emitted as normal assistant replies instead of failed turns.
- * Matched strictly (anchored, full-message) and only for known providers, so callers can treat
- * a single-message turn with no tool calls or reasoning as a structured stop without trusting
- * arbitrary prose.
+ * Matched strictly (anchored, full-message) and only for known providers, so callers can treat a
+ * turn that ends on one as a structured stop without trusting arbitrary prose.
  */
 export function isSyntheticProviderLimit(provider: string, text: string): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > NOTICE_MAX_CHARS) return false;
   if (ANTIGRAVITY_PROVIDER.test(provider.trim())) {
-    return ANTIGRAVITY_QUOTA_NOTICE.test(trimmed);
+    return ANTIGRAVITY_QUOTA_NOTICE.test(trimmed) || ANTIGRAVITY_WINDOW_NOTICE.test(trimmed);
   }
   return false;
+}
+
+/**
+ * False when a stop covers only some of the account's models. Antigravity meters Claude and GPT
+ * models ("third-party") apart from Gemini, so that stop must not park the whole account.
+ */
+export function coversWholeAccount(provider: string, scope: LimitScope): boolean {
+  return !(scope === "model" && ANTIGRAVITY_PROVIDER.test(provider.trim()));
 }
 
 /** Billing, credit and context stops: no amount of waiting or retrying clears them. */
@@ -131,6 +142,7 @@ export function isSubscriptionLimit(message: string, code?: string, reset: Date 
 export type LimitScope = "session" | "weekly" | "daily" | "model" | "unknown";
 
 export function limitScope(text: string): LimitScope {
+  if (/\bthird-party usage limit\b/i.test(text)) return "model";
   if (/5-hour|five-hour|session|rolling/i.test(text)) return "session";
   if (/weekly/i.test(text)) return "weekly";
   if (/daily/i.test(text)) return "daily";

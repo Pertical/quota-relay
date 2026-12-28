@@ -10,8 +10,8 @@ it can return that session to review the replacement's work and then archive the
 Quota Relay reads the turn that stopped from the agent timeline Paseo already has. It recognises
 short provider limit notices and reads the reset time from them, including compact durations such
 as `49h49m16s` and named time zones. Billing, credit and context-window stops are ignored, as is a
-notice quoted in a code block. An Antigravity quota reply emitted as a completed message is
-recognised when it is the turn's sole reply with no tool calls or reasoning. Confirming an inferred
+notice quoted in a code block. Antigravity reports a limit as an ordinary reply; it is recognised
+when the turn ends on that exact notice, including in the middle of work. Confirming an inferred
 limit switches accounts when switching is enabled and an eligible fallback exists, or waits for the
 stated reset otherwise. At the reset, plus up to a minute of jitter, it sends one continue prompt.
 It tries up to three times per stop.
