@@ -10,14 +10,17 @@ it can return that session to review the replacement's work and then archive the
 Quota Relay reads the turn that stopped from the agent timeline Paseo already has. It recognises
 short provider limit notices and reads the reset time from them, including compact durations such
 as `49h49m16s` and named time zones. Billing, credit and context-window stops are ignored, as is a
-notice quoted in a code block. An Antigravity quota reply emitted as a completed message is
-recognised when it is the turn's sole reply with no tool calls or reasoning. Confirming an inferred
+notice quoted in a code block. Antigravity reports a limit as an ordinary reply; it is recognised
+when the turn ends on that exact notice, including in the middle of work. Confirming an inferred
 limit switches accounts when switching is enabled and an eligible fallback exists, or waits for the
 stated reset otherwise. At the reset, plus up to a minute of jitter, it sends one continue prompt.
 It tries up to three times per stop.
 
 A bare rate limit, such as a 429 with no reset time, is treated as a short blip: the same agent
 continues after two minutes, and the task never moves to another account.
+
+A turn that failed because the network dropped can be continued too, when you turn that on. The same
+agent is tried after about 1, 3, 10, then 30 minutes and asked to check what already finished.
 
 When a task moves, the stopped agent keeps a handoff record until it is dismissed, reclaimed, or
 left untouched for two weeks, plus a marker in its Paseo metadata. A later turn on that agent cannot resume it beside the
@@ -44,14 +47,20 @@ providers with quota left, or relays that do not report usage, are offered.
 ## Settings
 
 - **Automatic resumes**: the master switch.
+- **Also resume after a connection failure**: continue an agent whose turn failed because the
+  network dropped. Never switches accounts. Off by default.
 - **Switch account instead of waiting**: start a new agent on the next account that is not out of
   quota. This spends that account's tokens.
 - **Accounts**: the order to try, picked from Paseo's providers and models. A provider known to be
-  out of quota is not offered; one without usage data stays selectable.
+  out of quota is skipped; one without usage data is assumed to have quota. Each account can have its own
+  thinking level, from the levels its model offers.
 - **Maximum handoffs per task**: how many times one task may move.
 - **Return to the original session after its reset**: send the original session back to review the
   replacement when its account has quota again, then archive the replacement chain. Off by default.
 - **Prefer the account with the most quota left**: pick by Paseo's usage data instead of list order.
+- **Let the new agent read the stopped agent's conversation**: tell the new agent to read
+  the stopped agent's messages in Paseo. Off by default: the new agent may be another
+  vendor, and the conversation is not redacted. A return brief does the same for the replacement.
 - **Include the stopped agent's last message**: off by default. It also controls whether a return
   brief includes the replacement's last message.
 - **Extra instructions**: added to every handoff brief.
@@ -60,11 +69,13 @@ providers with quota left, or relays that do not report usage, are offered.
 
 - It reads no credentials, makes no network calls and runs no processes. Quota is only inferred
   from what the provider said in the conversation and from Paseo's own usage data.
-- A handoff brief goes to the agent provider you chose. It contains your recent requests (with
+- A handoff brief goes to the agent provider you chose. It contains the stopped agent's Paseo id, your recent requests, your
+  answers to its questions with each question's last sentence (with
   key and token shapes redacted), the stopped agent's folder and the paths of files it edited.
-  The stopped agent's own output is not included unless you turn that on.
+  The stopped agent's own output is not included, and the new agent is not told to read its
+  conversation, unless you turn those on.
 - A return brief goes back to the original agent provider. It contains the replacement's provider
-  and title, the folder, and the paths of files it edited. The replacement's output is added only
+  and Paseo id, the folder, and the paths of files it edited. The replacement's output is added only
   when you turn on **Include the stopped agent's last message**.
 - Schedules, account cooldowns, handoff records (kept up to two weeks) and the last 24 hours of
   outcomes (agent ids, titles, providers and times) are stored on the daemon, readable by your user only. When a task is handed off, the

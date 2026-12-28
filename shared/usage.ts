@@ -1,5 +1,4 @@
 import type { AccountState, Accounts } from "./accounts";
-import type { FallbackTarget } from "./handoff";
 import { MAX_RESET_HORIZON_MS, type LimitScope } from "./limit";
 
 export interface UsageWindowInfo {
@@ -19,6 +18,10 @@ export interface UsageInfo {
   status?: string | null;
   fetchedAt?: string | null;
   windows?: UsageWindowInfo[];
+  /** What is left in each reported balance. */
+  balances?: number[];
+  /** Reports for other logins under the same provider id. */
+  others?: UsageInfo[];
 }
 
 const REFILL_MIN_PCT = 5;
@@ -73,7 +76,19 @@ export function parseUsage(payload: unknown): Map<string, UsageInfo> {
     const remainingValue = best ? remainingOf(best) : -1;
     const remaining = remainingValue >= 0 ? remainingValue : null;
     const resetsAt = typeof best?.resetsAt === "string" ? best.resetsAt : null;
-    usage.set(id, { remainingPct: remaining, resetsAt, status, fetchedAt, windows: parsedWindows });
+    const balances = (Array.isArray(provider?.balances) ? provider.balances : [])
+      .map((balance) => num(record(balance)?.remaining))
+      .filter((left): left is number => left !== null);
+    const { others = [], ...prior } = usage.get(id) ?? {};
+    usage.set(id, {
+      remainingPct: remaining,
+      resetsAt,
+      status,
+      fetchedAt,
+      windows: parsedWindows,
+      balances,
+      ...(usage.has(id) ? { others: [...others, prior as UsageInfo] } : {}),
+    });
   }
   return usage;
 }
@@ -83,40 +98,6 @@ function remainingOf(window: Json): number {
   if (remaining !== null) return Math.min(100, Math.max(0, remaining));
   const used = num(window.usedPct);
   return used === null ? -1 : Math.min(100, Math.max(0, 100 - used));
-}
-
-/**
- * Orders eligible accounts by headroom, healthiest first. Accounts whose usage is unknown keep
- * their chain order and sit after the known ones: a guess is worse than a stated number.
- */
-export function rankByHeadroom(candidates: FallbackTarget[], usage: Map<string, UsageInfo>): FallbackTarget[] {
-  return candidates
-    .map((target, index) => ({ target, index, headroom: usage.get(target.provider)?.remainingPct ?? null }))
-    .sort((a, b) => {
-      if (a.headroom === null && b.headroom === null) return a.index - b.index;
-      if (a.headroom === null) return 1;
-      if (b.headroom === null) return -1;
-      return b.headroom - a.headroom || a.index - b.index;
-    })
-    .map((entry) => entry.target);
-}
-
-/**
- * A provider whose reported window still has meaningful room. Unknown usage counts as usable;
- * a spent window whose reset has already passed is treated the same way, because the report is
- * probably stale and the account has refilled.
- */
-export function hasHeadroom(
-  usage: Map<string, UsageInfo>,
-  provider: string,
-  minimumPct = 1,
-  now: Date = new Date(),
-): boolean {
-  const info = usage.get(provider);
-  if (!info || info.remainingPct === null) return true;
-  if (info.remainingPct >= minimumPct) return true;
-  const reset = info.resetsAt ? Date.parse(info.resetsAt) : Number.NaN;
-  return Number.isFinite(reset) && reset <= now.getTime();
 }
 
 const isModelWindow = (window: UsageWindowInfo): boolean =>
@@ -153,6 +134,8 @@ export function reconcileAccountWithUsage(
 ): "clear" | { resetAt: string } | "keep" {
   if (!info) return "keep";
   if (info.status && info.status !== "available") return "keep";
+  // With several logins under one id, a refilled one may not be the account that ran out.
+  if (info.others && info.others.length > 0) return "keep";
   const fetchedMs = info.fetchedAt ? Date.parse(info.fetchedAt) : Number.NaN;
   const updatedMs = Date.parse(state.updatedAt);
   if (!Number.isFinite(fetchedMs) || (Number.isFinite(updatedMs) && fetchedMs <= updatedMs)) {

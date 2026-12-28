@@ -27,11 +27,21 @@ const schema = z.object({
    */
   handoffIncludeLastMessage: z.boolean().default(false),
   /**
+   * Tell the new agent how to read the stopped agent's conversation in Paseo. Off by default for the
+   * same reason: the whole conversation may then reach another vendor, without redaction.
+   */
+  handoffReadConversation: z.boolean().default(false),
+  /**
    * When the stopped account's window resets, send the original session back to review the
    * replacement's work, then archive the replacement chain. Off by default: it spends the
    * original account's tokens and archives agents.
    */
   reclaimAfterReset: z.boolean().default(false),
+  /**
+   * Also continue an agent whose turn failed because the connection did. Off by default: it sends
+   * prompts for a reason other than a usage limit.
+   */
+  resumeAfterDisconnect: z.boolean().default(false),
 });
 
 export type Settings = z.output<typeof schema>;
@@ -48,3 +58,9 @@ export const MAX_HOPS_LIMIT = 5;
 export const DEFAULT_PROMPT =
   "Continue the unfinished work from where it stopped. " +
   "Don't redo finished work, interrupt anything still running, or restart what the user canceled.";
+
+/** A dropped response can leave an edit or a command half done, so this one asks for a check first. */
+export const RECONNECT_PROMPT =
+  "The connection failed and cut off your last turn. First check what it already finished, such as " +
+  "edited files and commands that ran. " +
+  DEFAULT_PROMPT;

@@ -21,7 +21,9 @@ const settings: Settings = {
   maxHops: 2,
   handoffNote: null,
   handoffIncludeLastMessage: false,
+  handoffReadConversation: false,
   reclaimAfterReset: false,
+  resumeAfterDisconnect: false,
 };
 
 /** A timeline entry exactly as Paseo sends it. */
@@ -121,9 +123,9 @@ test("a second hop passes on the requests the first brief carried", async () => 
   const brief = "You are continuing work started by another agent (Task) on claude, which stopped...";
   const { created } = await run([entry({ type: "user_message", text: brief })], LIMIT, {
     provider: "codex",
-    metadata: { "quota-relay.hop": 1, [REQUESTS_KEY]: ["Refactor the auth module."] },
+    metadata: { "quota-relay.hop": 1, "quota-relay.from": "claude", [REQUESTS_KEY]: ["Refactor the auth module."] },
   });
-  assert.equal(created.length, 0, "codex is last in the chain");
+  assert.equal(created.length, 0, "claude is where the task came from, and nothing says it has quota again");
   const second = await run([entry({ type: "user_message", text: brief })], LIMIT, {
     metadata: { "quota-relay.hop": 1, [REQUESTS_KEY]: ["Refactor the auth module."] },
   });

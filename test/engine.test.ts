@@ -21,8 +21,10 @@ const settings = (over: Partial<Settings> = {}): Settings => ({
   handoffNote: null,
   maxHops: 1,
   handoffIncludeLastMessage: false,
+  handoffReadConversation: false,
   rebalance: false,
   reclaimAfterReset: false,
+  resumeAfterDisconnect: false,
   ...over,
 });
 
@@ -1338,14 +1340,14 @@ test("antigravity synthetic quota reply schedules resume and cooldown when autoS
   assert.ok(resetMs >= ANTIGRAVITY_MS - 5_000 && resetMs <= ANTIGRAVITY_MS + 10_000, `resetMs=${resetMs}`);
 });
 
-test("antigravity notice stays confirm when turn has tool calls, extra assistant prose, reasoning, or wrong provider", async () => {
+test("an antigravity notice waits for a confirmation when it is quoted, worked past, or from another provider", async () => {
   const cases: Array<{ name: string; provider: string; items: Array<Record<string, unknown>> }> = [
     {
-      name: "tool_call",
+      name: "worked_past",
       provider: "antigravity",
       items: [
-        entry({ type: "tool_call", detail: { type: "read", filePath: "/repo/README.md" } }, "t1"),
         entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "t1"),
+        entry({ type: "tool_call", detail: { type: "read", filePath: "/repo/README.md" } }, "t1"),
       ],
     },
     {
@@ -1353,14 +1355,6 @@ test("antigravity notice stays confirm when turn has tool calls, extra assistant
       provider: "antigravity",
       items: [
         entry({ type: "assistant_message", text: "The log printed this error:" }, "t1"),
-        entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "t1"),
-      ],
-    },
-    {
-      name: "reasoning",
-      provider: "antigravity",
-      items: [
-        entry({ type: "reasoning", text: "I should quote the quota message verbatim." }, "t1"),
         entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "t1"),
       ],
     },
@@ -1412,6 +1406,7 @@ test("confirming a heuristic limit hands off when autoSwitch is enabled and reco
     entries: [
       entry({ type: "tool_call", detail: { type: "read", filePath: "/repo/a.ts" } }, "turn-ch"),
       entry({ type: "user_message", text: "Ship the fix" }, "turn-ch"),
+      entry({ type: "assistant_message", text: "The log printed this error:" }, "turn-ch"),
       entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "turn-ch"),
     ],
   });
@@ -1551,6 +1546,7 @@ test("confirming a heuristic limit while agent is running returns error and leav
     snapshot: { status: "running", lastUserMessageAt: null, workspaceId: "wks-1" },
     entries: [
       entry({ type: "tool_call", detail: { type: "read", filePath: "/repo/a.ts" } }, "turn-cr"),
+      entry({ type: "assistant_message", text: "The log printed this error:" }, "turn-cr"),
       entry({ type: "assistant_message", text: ANTIGRAVITY_NOTICE }, "turn-cr"),
     ],
   });

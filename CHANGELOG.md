@@ -1,5 +1,45 @@
 # Changelog
 
+## 0.5.0
+
+- **Switching checks quota properly.** The list order is followed exactly, skipping accounts known to
+  be out or nearly out (under 5%). An account Paseo has no usage for is assumed to have quota.
+- **Usage is matched to the right account and model.** Providers that meter model lines separately
+  are judged by the model that would run, every window that applies counts, and a report named after
+  the vendor (`deepseek`) is used for a longer provider id (`deepseek-harness-native`).
+- **No more Save button.** Adding, removing, reordering or changing an account saves at once, like the
+  switches. Extra instructions save when you stop typing or leave the screen. Before, account changes
+  were dropped without a warning unless you found **Save** further down.
+- **Choose a thinking level per account.** Each account in the list has a **Thinking level** with the
+  levels its model offers. The default stays the model's own. If a model no longer offers the chosen
+  level, the new agent starts at the default instead of failing.
+- **The account list wraps around.** The last account can now move a task to an earlier one. A task
+  returns to the account it just left only when that account is known to have quota again.
+- **The new agent can read the stopped agent's conversation.** New setting, off by default. The brief
+  tells it how to read it in Paseo. A return brief does the same for the replacement.
+- **Briefs name the other agent by its Paseo id** instead of its title. The new agent's name, the
+  waiting list and recent activity use the session name you see in Paseo, not "Untitled".
+- **Your requests are found in long tasks.** The brief looks further back when one long turn has
+  pushed your messages out of the recent timeline. It also includes your answers to Claude's
+  questions, each with the question's last sentence.
+- **No switch when the reset is close.** If the account resets within 15 minutes, the task waits.
+- **Antigravity limits in the middle of work are caught.** Antigravity reports a limit as an ordinary
+  reply. It was only trusted when the agent had done nothing else in that turn, and only in one
+  wording. Now a turn that ends on either known notice counts. A limit on its Claude and GPT models
+  no longer marks its Gemini models as out of quota.
+- **Cancelled tasks stay in recent activity**, so they can be told apart from missed ones.
+- **A return is not reviewed twice.** If the original agent hits its limit after the review has
+  started, the return is closed and the stop is handled like any other. Before, the same review was
+  sent again after the reset.
+
+## 0.4.0
+
+- **Resume after a connection failure.** New setting, off by default. When a turn fails because the
+  network dropped, the same agent is continued after about 1, 3, 10, then 30 minutes, and is asked to
+  check what already finished first. It never switches accounts. Only the error a failed turn
+  reports counts, and login, certificate and blocked-region errors are left for you. Tries are
+  counted separately from usage limits, and a waiting limit reset is never replaced.
+
 ## 0.3.2
 
 - **Accounts out of quota updates after quota resets early.** Recorded cooldowns are now

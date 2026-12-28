@@ -61,6 +61,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
 
   const settingsReady = settings.status === "ready";
   const enabled = settingsReady && settings.values.enabled;
+  const reconnects = settingsReady && settings.values.resumeAfterDisconnect;
   const toggle = () => {
     if (settings.status !== "ready" || settings.saving) return;
     setSaveError(null);
@@ -185,7 +186,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
 
       <Text style={styles.section}>Scheduled</Text>
       {pending.length === 0 ? (
-        <Text style={styles.hint}>Nothing waiting. This fills when an agent stops at a usage limit.</Text>
+        <Text style={styles.hint}>Nothing waiting. This fills when an agent stops at a usage limit{reconnects ? " or loses its connection" : ""}.</Text>
       ) : (
         pendingGroups.map((group) => (
           <View key={group.projectName ?? group.jobs[0].agentId} style={{ gap: 8 }}>
@@ -213,7 +214,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
                         }
                         return `${job.provider} · limit seen in the agent's message — confirm to send`;
                       })()
-                    : `${job.provider} · resumes at ${when(job.dueAt)}${job.attempts > 0 ? ` · ${job.attempts} sent` : ""}`}
+                    : `${job.provider}${job.cause === "connection" ? " · connection failed" : ""} · resumes at ${when(job.dueAt)}${job.attempts > 0 ? ` · ${job.attempts} sent` : ""}`}
                 </Text>
                 <View style={styles.actions}>
                   <Pressable

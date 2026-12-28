@@ -25,8 +25,8 @@ or cancel.
 To move tasks to another account instead of waiting, open **Settings → Quota Relay**, turn on
 **Switch account instead of waiting**, and add accounts in the order to try. Each account is
 chosen from Paseo's providers and models. Only providers with quota left, or relays that don't
-report usage, are offered. Paseo reports usage per provider, so an account with room keeps all of
-its models selectable.
+report usage, are offered. Each model shows what is left for it, since some providers meter their
+models separately. Each account also has a **Thinking level**, when its model offers a choice.
 
 When a task has moved, its card under **Handed off** has **Return**, **Open** and **Dismiss**.
 **Return** asks the original session to review the replacement's work. Turn on **Return to the
@@ -34,7 +34,8 @@ original session after its reset** to do that automatically when the original ac
 again; the replacement is archived after the original's review turn completes.
 
 If Paseo's provider list can't be read, the same field accepts the text form: provider ids in
-order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
+order, with `/model` to pick a model and a thinking level in parentheses after a space, as in
+`claude-work, codex/gpt-5 (high)`.
 
 ## How it behaves
 
@@ -44,9 +45,20 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
   tries per stop.
 - **Rate-limit blips.** A bare `429 Too Many Requests` with no reset is not a used-up
   subscription. It waits two minutes on the same agent and never switches accounts.
-- **Switch accounts.** A new agent starts in the same workspace on the next account that is not
-  out of quota. It gets a short brief: your recent requests, the folder the stopped agent was
+- **Connection failures.** Off by default. Turn on **Also resume after a connection failure** to
+  continue an agent whose turn failed because the network dropped. It waits about 1, 3, 10, then 30
+  minutes between tries, stays on the same agent, and asks it to check what already finished. The
+  plugin doesn't test the connection; it only waits and tries again. Login, certificate and
+  blocked-region errors are left for you, since a retry can't fix them.
+- **Switch accounts.** A new agent starts in the same workspace on the next account in your list,
+  wrapping around at the end. The order is followed exactly; accounts that are out, or under 5%, are
+  skipped, and one Paseo has no usage for is assumed to have quota. If every account is out, or
+  the reset is under 15 minutes away, the task waits for its own reset. The new agent gets a short brief: the stopped agent's
+  Paseo id, your recent requests and answers to its questions, the folder the stopped agent was
   working in, and the files it edited (paths only). It is told to inspect the working tree first.
+- **Read the conversation.** Off by default. Turn on **Let the new agent read the stopped agent's
+  conversation** to have the brief tell the new agent to read the stopped agent's messages, through
+  Paseo's `get_agent_activity` tool or `paseo logs`. The short brief stays as a fallback.
 - **Return after reset.** When the stopped account has quota again, the original session can be
   sent back to review what the replacement changed: `git status`, `git diff`, and the replacement's
   edited files. It is told to keep the work that is correct and not redo it. The replacement chain
@@ -62,19 +74,23 @@ order, with `/model` to pick a model, as in `claude-work, codex/gpt-5`.
 
 ## Privacy
 
-- **What a handoff sends to the other account:** your own recent requests (with key and token
+- **What a handoff sends to the other account:** the stopped agent's Paseo id, your own recent requests and your answers to
+  the agent's questions, each with that question's last sentence (with key and token
   shapes redacted), the working directory, the edited file paths, and any extra instructions you
   set. The stopped agent's output is not copied unless you turn on **Include the stopped agent's
-  last message**, because the new agent may be a different vendor.
+  last message** or **Let the new agent read the stopped agent's conversation**, because the new
+  agent may be a different vendor. With the second one, the new agent is told to read the
+  whole conversation, and nothing in it is redacted. With it off, the id only names the agent.
 - **What a return sends to the original account:** that the task moved, the replacement's provider
-  and title, the working directory, and the paths of files it edited. The replacement's output is
+  and Paseo id, the working directory, and the paths of files it edited. The replacement's output is
   added only with the same **Include the stopped agent's last message** switch.
 - **What is stored:** agent ids, titles, provider ids and times, in
   `plugin-data/quota-relay/` under the Paseo home. The folder is owner-only and writes are atomic.
   The plugin's own files hold no conversation text. The redacted requests from a handoff brief
   are kept in the new agent's Paseo metadata, on your machine, so a further handoff can pass them
   on.
-- **Only reported stops act on their own.** A limit-looking sentence in the agent's own text only
+- **Only reported stops act on their own.** A connection failure counts only when the failed turn
+  itself reports it. A limit-looking sentence in the agent's own text only
   shows a **Confirm** row. Quoted docs or tool output can't send a prompt.
 - **One handoff per stopped agent.** Once a task moves, a later turn on the stopped agent is left
   alone. It cannot be resumed beside the replacement, and its next limit cannot start a second
