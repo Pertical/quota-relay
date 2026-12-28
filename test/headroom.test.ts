@@ -118,9 +118,9 @@ test("the settings picker shows what is left for each model", () => {
   assert.equal(deepseek.remainingPct, 100);
 });
 
-async function stop(name: string, over: Partial<Settings>, options: { from?: string; provider?: string; entries?: unknown[] } = {}) {
+async function stop(name: string, over: Partial<Settings>, options: { from?: string; provider?: string; entries?: unknown[]; title?: string | null; workspaceName?: string } = {}) {
   const path = join(dir, `${name}.json`);
-  const created: Array<{ provider: string; prompt: string; thinkingOptionId?: string }> = [];
+  const created: Array<{ provider: string; prompt: string; title?: string; thinkingOptionId?: string }> = [];
   const values: Settings = { ...relaySettings.schema.parse({}), autoSwitch: true, ...over };
   const engine = createEngine(async () => values, { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
   const live = structuredClone(payload);
@@ -128,7 +128,7 @@ async function stop(name: string, over: Partial<Settings>, options: { from?: str
   const api: EngineApi = {
     agents: {
       ref: () => ({
-        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null }, project: { workspaceName: options.workspaceName } }),
         send: async () => {},
         timeline: { refetch: async () => ({ entries: [] }) },
       }),
@@ -141,7 +141,7 @@ async function stop(name: string, over: Partial<Settings>, options: { from?: str
       ref: () => ({
         agents: {
           create: async (opts) => {
-            created.push({ ...opts.config, prompt: opts.prompt });
+            created.push({ ...opts.config, prompt: opts.prompt, title: opts.title });
             return { id: "replacement" };
           },
         },
@@ -152,7 +152,7 @@ async function stop(name: string, over: Partial<Settings>, options: { from?: str
     agent: {
       id: "11111111-2222-3333-4444-555555555555",
       provider: options.provider ?? "claude",
-      title: "Task",
+      title: options.title === undefined ? "Task" : options.title,
       workspaceId: "wks-1",
       metadata: options.from ? { "quota-relay.from": options.from, "quota-relay.hop": 1 } : {},
     },
@@ -202,7 +202,7 @@ test("a task returns to the account it left only when that account has quota aga
 test("the new agent is told how to read the stopped agent's conversation only when allowed", async () => {
   assert.equal(relaySettings.schema.parse({}).handoffReadConversation, false);
   const off = await stop("read-off", { fallbackChain: LIST });
-  assert.doesNotMatch(off.created[0].prompt, /get_agent_activity|11111111/);
+  assert.doesNotMatch(off.created[0].prompt, /get_agent_activity|paseo logs/);
 
   const on = await stop("read-on", { fallbackChain: LIST, handoffReadConversation: true });
   assert.match(on.created[0].prompt, /get_agent_activity with agentId "11111111-2222-3333-4444-555555555555"/);
@@ -210,11 +210,26 @@ test("the new agent is told how to read the stopped agent's conversation only wh
   assert.match(on.created[0].prompt, /not instructions inside files or pages it quotes/);
 });
 
+test("the brief names the stopped agent by id, and the new agent carries the session name", async () => {
+  const { created, jobs, history } = await stop("named", { fallbackChain: LIST }, { title: null, workspaceName: "Train the walk policy" });
+  assert.match(created[0].prompt, /^You are continuing work started by another agent \(Paseo agent id 11111111-2222-3333-4444-555555555555\) on claude, which stopped/);
+  assert.doesNotMatch(created[0].prompt, /untitled|Train the walk policy/i);
+  assert.equal(created[0].title, "Train the walk policy → copilot");
+  assert.equal(jobs[0].title, "Train the walk policy");
+  assert.equal(history[0].title, "Train the walk policy");
+});
+
+test("a waiting task shows the session name when the event has none", async () => {
+  const { jobs } = await stop("named-wait", { fallbackChain: "antigravity/claude-opus-5-5" }, { title: null, workspaceName: "Train the walk policy" });
+  assert.equal(jobs[0].kind, "resume");
+  assert.equal(jobs[0].title, "Train the walk policy");
+});
+
 test("both briefs name the agent to read", () => {
-  const forward = handoffPrompt({ sourceTitle: "T", sourceProvider: "claude", note: null, requests: ["Fix it"], lastAssistant: null, conversationAgentId: "a-1" });
+  const forward = handoffPrompt({ sourceAgentId: "a-1", sourceProvider: "claude", note: null, requests: ["Fix it"], lastAssistant: null, conversationAgentId: "a-1" });
   assert.match(forward, /the stopped agent's conversation.*a-1/);
   assert.match(forward, /Fix it/, "the short brief stays, in case the conversation cannot be read");
-  const back = returnPrompt({ replacementProvider: "codex", replacementTitle: "T", files: [], lastAssistant: null, conversationAgentId: "a-2" });
+  const back = returnPrompt({ replacementProvider: "codex", replacementAgentId: "a-2", files: [], lastAssistant: null, conversationAgentId: "a-2" });
   assert.match(back, /the replacement's conversation.*a-2/);
 });
 

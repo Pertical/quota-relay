@@ -483,7 +483,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
               />
               <SettingsSwitch
                 label="Let the new agent read the stopped agent's conversation"
-                hint="Gives it the stopped agent's id so it can read the messages in Paseo. Off by default: the new agent may be another vendor, and nothing in the conversation is redacted."
+                hint="Tells it to read the stopped agent's messages in Paseo. Off by default: the new agent may be another vendor, and nothing in the conversation is redacted."
                 value={values.handoffReadConversation}
                 onValueChange={(handoffReadConversation) => change({ handoffReadConversation })}
               />

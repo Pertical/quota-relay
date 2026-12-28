@@ -1,5 +1,5 @@
 import { clearAccount as dropAccount, coolingUntil, isCooling, pruneAccounts, recordAccount, type Accounts } from "../shared/accounts";
-import { briefRequests, candidateTargets, formatTarget, HANDOFF_LEAD, handoffPrompt, parseChain, RETURN_LEAD, returnPrompt, targetSelector, type FallbackTarget } from "../shared/handoff";
+import { briefRequests, candidateTargets, formatTarget, HANDOFF_LEAD, handoffPrompt, MAX_REQUESTS, parseChain, RETURN_LEAD, returnPrompt, targetSelector, type FallbackTarget } from "../shared/handoff";
 import { appendHistory, readHistory } from "./history";
 import { recentHistory, type HistoryEntry } from "../shared/history";
 import { isConnectionFailure } from "../shared/connection";
@@ -129,6 +129,10 @@ export const HANDED_OFF_KEY = "quota-relay.handedOffTo";
 
 /** Timeline entries scanned for the user's recent requests when a handoff is written. */
 const REQUEST_SCAN_ENTRIES = 200;
+/** How far back to look when those hold too few requests: one long turn can fill hundreds of entries. */
+const REQUEST_DEEP_SCAN_ENTRIES = 1_000;
+/** A reset this close is waited for. A new agent would still be reading in when the account is back. */
+const RESET_SOON_MS = 15 * 60_000;
 /** Turns read back when deciding whether a newer message came from the user. */
 const REPLY_SCAN_TURNS = 20;
 /** Automatic review attempts per handoff before automatic returns stop. */
@@ -146,6 +150,8 @@ const MODEL_LOOKUP_MS = 5_000;
  * also has to cover creating the replacement.
  */
 const HANDOFF_USAGE_MS = 15_000;
+/** The session's name only labels the task, so a slow answer must not hold up the stop. */
+const TITLE_LOOKUP_MS = 2_000;
 const RETURN_SOURCE_UNKNOWN = "Could not verify whether the original session was used";
 /** How long a due resume may wait on an unreadable timeline before it is dropped. */
 const UNREADABLE_GIVE_UP_MS = 60 * 60_000;
@@ -187,6 +193,9 @@ const RECONNECT_WAIT_MS = [1, 3, 10, 30].map((minutes) => minutes * 60_000);
 const MAX_JITTER_MS = 60_000;
 /** How often a deferred replacement archive is retried while the replacement is busy. */
 const RECLAIM_RETRY_MS = 60_000;
+
+const resetsSoon = (reset: Date | null, now: Date): boolean =>
+  reset !== null && reset.getTime() - now.getTime() <= RESET_SOON_MS;
 
 const jitter = (): number => Math.floor(Math.random() * MAX_JITTER_MS);
 
@@ -493,23 +502,53 @@ export function createEngine(
    * brief, so requests a previous hop carried come first. Files: the paths the agent edited, so the
    * replacement looks there first instead of exploring. Paths only, never contents.
    */
+  /**
+   * What the user chose when the agent asked. Long tasks are often steered this way, with no typed
+   * message at all. Only the question's last sentence is kept, so that a short answer makes sense.
+   */
+  function answersIn(item: TimelineItem | null | undefined): string[] {
+    const call = item as { type?: unknown; name?: unknown; status?: unknown; detail?: { text?: unknown } | null } | null | undefined;
+    if (call?.type !== "tool_call" || call.name !== "AskUserQuestion" || call.status !== "completed") return [];
+    if (typeof call.detail?.text !== "string") return [];
+    return call.detail.text.split(/\n{2,}/).flatMap((block) => {
+      const cut = block.trim().lastIndexOf("\n");
+      if (cut === -1) return [];
+      const asked = block.trim().slice(0, cut).trim();
+      const answer = block.trim().slice(cut + 1).trim();
+      const question = (/[^.?!\n]*\?$/.exec(asked)?.[0] ?? asked).trim().slice(-200);
+      return answer ? [`(answering "${question}") ${answer}`] : [];
+    });
+  }
+
   async function briefContext(api: EngineApi, event: TurnEvent, turn: TurnContext): Promise<{ requests: string[]; files: string[] }> {
     const isUser = (text: string) => !isSyntheticUserMessage(text);
 
     let own = turn.user;
     const files = new Set<string>();
     try {
-      const page = await api.agents.ref(event.agent.id).timeline.refetch({ direction: "tail", limit: REQUEST_SCAN_ENTRIES });
-      const scanned: string[] = [];
-      for (const entry of page?.entries ?? []) {
-        const item = timelineItem(entry);
-        if (item?.type === "user_message" && typeof item.text === "string" && isUser(item.text)) {
-          scanned.push(item.text);
-        }
-        const path = editedPath(item);
+      const timeline = api.agents.ref(event.agent.id).timeline;
+      const requestsIn = (entries: unknown[]): string[] =>
+        entries.flatMap((entry) => {
+          const item = timelineItem(entry);
+          if (item?.type === "user_message" && typeof item.text === "string" && isUser(item.text)) return [item.text];
+          return answersIn(item);
+        });
+      const recent = (await timeline.refetch({ direction: "tail", limit: REQUEST_SCAN_ENTRIES }))?.entries ?? [];
+      for (const entry of recent) {
+        const path = editedPath(timelineItem(entry));
         if (path) files.add(path);
       }
+      let scanned = requestsIn(recent);
       if (scanned.length > 0) own = scanned;
+      if (scanned.length < MAX_REQUESTS && recent.length >= REQUEST_SCAN_ENTRIES) {
+        const older = await withTimeout(
+          timeline.refetch({ direction: "tail", limit: REQUEST_DEEP_SCAN_ENTRIES }),
+          MODEL_LOOKUP_MS,
+          "timeline",
+        );
+        scanned = requestsIn(older?.entries ?? []);
+        if (scanned.length > 0) own = scanned;
+      }
     } catch (error) {
       console.error("[quota-relay] could not read recent requests", codeOf(error));
     }
@@ -612,6 +651,21 @@ export function createEngine(
     }
   }
 
+  /**
+   * The turn event's title can be empty or the text Paseo generated from the first message. Label
+   * the task with the session name the user sees instead.
+   */
+  async function withSessionName(api: EngineApi, event: TurnEvent): Promise<TurnEvent> {
+    try {
+      const live = await withTimeout(api.agents.ref(event.agent.id).refresh(), TITLE_LOOKUP_MS, "refresh");
+      const title = sessionDisplayName(live?.project?.workspaceName, event.agent.title ?? live?.agent?.title);
+      return { ...event, agent: { ...event.agent, title } };
+    } catch (error) {
+      console.error(`[quota-relay] could not read the name of ${event.agent.id}`, codeOf(error));
+      return event;
+    }
+  }
+
   async function handoff(
     api: EngineApi,
     event: TurnEvent,
@@ -661,7 +715,7 @@ export function createEngine(
     const context = await briefContext(api, event, turn);
     const requests = briefRequests(context.requests);
     const prompt = handoffPrompt({
-      sourceTitle: event.agent.title,
+      sourceAgentId: event.agent.id,
       sourceProvider: event.agent.provider,
       sourceCwd: event.agent.cwd ?? null,
       note: settings.handoffNote,
@@ -940,7 +994,7 @@ export function createEngine(
     const context = await replacementContext(api, latest.id);
     const prompt = returnPrompt({
       replacementProvider: latest.agent.provider ?? null,
-      replacementTitle: latest.agent.title ?? null,
+      replacementAgentId: latest.id,
       cwd: latest.agent.cwd ?? null,
       files: context.files,
       // The same privacy switch as the handoff brief: the replacement may have run on another
@@ -1297,7 +1351,7 @@ export function createEngine(
     // review is done: archive the chain and forget the handoff. A limit or a failed turn keeps the
     // record, and makes the return retryable: the account may have run out again, or the review
     // may need another attempt, while the replacement is still the only way the task is moving.
-    const returning = (await jobs()).find(
+    let returning = (await jobs()).find(
       (entry) => entry.agentId === event.agent.id && entry.kind === "handoff" && entry.returnedAt !== null,
     );
     const now = new Date();
@@ -1347,6 +1401,14 @@ export function createEngine(
       turn.errors.length === 0 &&
       (assistantMessages.length > 0 || turn.toolCalls > 0);
 
+    // The review had started working, so its brief arrived. Sending it again after the reset would
+    // restart a review that may be long finished: one turn can run on for hours. Close the return and
+    // treat this as any other stop.
+    if (returning && structured && turn.toolCalls > 0 && (await reclaim(api, returning))) {
+      event = { ...event, agent: { ...event.agent, metadata: { ...event.agent.metadata, [HANDED_OFF_KEY]: null } } };
+      returning = undefined;
+    }
+
     if (returning) {
       if (notice && structured) {
         await serialize(async () => {
@@ -1381,6 +1443,8 @@ export function createEngine(
       }
       return;
     }
+
+    if (notice || disconnected) event = await withSessionName(api, event);
 
     if (!notice) {
       if (turnSucceeded && isCooling(await accounts(), event.agent.provider, now)) {
@@ -1475,7 +1539,11 @@ export function createEngine(
     // A bare 429 clears in minutes: moving the task to another vendor would cost far more than
     // waiting. A sub-agent belongs to its parent, so it is resumed in place, never replaced.
     const transient = !isSubscriptionLimit(notice, failed?.code, reset);
-    const canMove = settings.autoSwitch && !transient && !event.agent.parentAgentId;
+    const canMove =
+      settings.autoSwitch &&
+      !transient &&
+      !event.agent.parentAgentId &&
+      !resetsSoon(reset ?? coolingUntil(await accounts(), provider, now), now);
 
     if (canMove && Number.isFinite(hop) && hop < settings.maxHops) {
       const result = await attemptHandoff(api, event, settings, turn, hop, reset, now);
@@ -1923,7 +1991,8 @@ export function createEngine(
         hop < settings.maxHops &&
         Boolean(workspaceId) &&
         Boolean(api.workspaces) &&
-        candidateTargets(chain, job.provider).length > 0;
+        candidateTargets(chain, job.provider).length > 0 &&
+        !resetsSoon(reset ?? coolingUntil(await accounts(), job.provider, now), now);
       if (canMove && snapshot.status === "running") {
         return { ok: false, error: "The agent is running" };
       }

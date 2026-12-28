@@ -58,8 +58,8 @@ providers with quota left, or relays that do not report usage, are offered.
 - **Return to the original session after its reset**: send the original session back to review the
   replacement when its account has quota again, then archive the replacement chain. Off by default.
 - **Prefer the account with the most quota left**: pick by Paseo's usage data instead of list order.
-- **Let the new agent read the stopped agent's conversation**: give the new agent the stopped
-  agent's id so it can read the messages in Paseo. Off by default: the new agent may be another
+- **Let the new agent read the stopped agent's conversation**: tell the new agent to read
+  the stopped agent's messages in Paseo. Off by default: the new agent may be another
   vendor, and the conversation is not redacted. A return brief does the same for the replacement.
 - **Include the stopped agent's last message**: off by default. It also controls whether a return
   brief includes the replacement's last message.
@@ -69,12 +69,13 @@ providers with quota left, or relays that do not report usage, are offered.
 
 - It reads no credentials, makes no network calls and runs no processes. Quota is only inferred
   from what the provider said in the conversation and from Paseo's own usage data.
-- A handoff brief goes to the agent provider you chose. It contains your recent requests (with
+- A handoff brief goes to the agent provider you chose. It contains the stopped agent's Paseo id, your recent requests, your
+  answers to its questions with each question's last sentence (with
   key and token shapes redacted), the stopped agent's folder and the paths of files it edited.
-  The stopped agent's own output is not included, and its conversation is not opened to the new
-  agent, unless you turn those on.
+  The stopped agent's own output is not included, and the new agent is not told to read its
+  conversation, unless you turn those on.
 - A return brief goes back to the original agent provider. It contains the replacement's provider
-  and title, the folder, and the paths of files it edited. The replacement's output is added only
+  and Paseo id, the folder, and the paths of files it edited. The replacement's output is added only
   when you turn on **Include the stopped agent's last message**.
 - Schedules, account cooldowns, handoff records (kept up to two weeks) and the last 24 hours of
   outcomes (agent ids, titles, providers and times) are stored on the daemon, readable by your user only. When a task is handed off, the

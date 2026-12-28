@@ -52,11 +52,12 @@ order, with `/model` to pick a model and a thinking level in parentheses after a
   blocked-region errors are left for you, since a retry can't fix them.
 - **Switch accounts.** A new agent starts in the same workspace on the next account in your list,
   wrapping around at the end. The order is followed exactly; accounts that are out, or under 5%, are
-  skipped, and one Paseo has no usage for is assumed to have quota. If every account is out, the
-  task waits for its own reset. The new agent gets a short brief: your recent requests, the folder the stopped agent was
+  skipped, and one Paseo has no usage for is assumed to have quota. If every account is out, or
+  the reset is under 15 minutes away, the task waits for its own reset. The new agent gets a short brief: the stopped agent's
+  Paseo id, your recent requests and answers to its questions, the folder the stopped agent was
   working in, and the files it edited (paths only). It is told to inspect the working tree first.
 - **Read the conversation.** Off by default. Turn on **Let the new agent read the stopped agent's
-  conversation** to add the stopped agent's id to the brief, with how to read its messages through
+  conversation** to have the brief tell the new agent to read the stopped agent's messages, through
   Paseo's `get_agent_activity` tool or `paseo logs`. The short brief stays as a fallback.
 - **Return after reset.** When the stopped account has quota again, the original session can be
   sent back to review what the replacement changed: `git status`, `git diff`, and the replacement's
@@ -73,14 +74,15 @@ order, with `/model` to pick a model and a thinking level in parentheses after a
 
 ## Privacy
 
-- **What a handoff sends to the other account:** your own recent requests (with key and token
+- **What a handoff sends to the other account:** the stopped agent's Paseo id, your own recent requests and your answers to
+  the agent's questions, each with that question's last sentence (with key and token
   shapes redacted), the working directory, the edited file paths, and any extra instructions you
   set. The stopped agent's output is not copied unless you turn on **Include the stopped agent's
   last message** or **Let the new agent read the stopped agent's conversation**, because the new
-  agent may be a different vendor. With the second one, the new agent can read the whole
-  conversation, and nothing in it is redacted.
+  agent may be a different vendor. With the second one, the new agent is told to read the
+  whole conversation, and nothing in it is redacted. With it off, the id only names the agent.
 - **What a return sends to the original account:** that the task moved, the replacement's provider
-  and title, the working directory, and the paths of files it edited. The replacement's output is
+  and Paseo id, the working directory, and the paths of files it edited. The replacement's output is
   added only with the same **Include the stopped agent's last message** switch.
 - **What is stored:** agent ids, titles, provider ids and times, in
   `plugin-data/quota-relay/` under the Paseo home. The folder is owner-only and writes are atomic.

@@ -16,7 +16,16 @@
 - **The account list wraps around.** The last account can now move a task to an earlier one. A task
   returns to the account it just left only when that account is known to have quota again.
 - **The new agent can read the stopped agent's conversation.** New setting, off by default. The brief
-  gives the agent's id and how to read it in Paseo. A return brief does the same for the replacement.
+  tells it how to read them in Paseo. A return brief does the same for the replacement.
+- **Briefs name the other agent by its Paseo id** instead of its title. The new agent's name, the
+  waiting list and recent activity use the session name you see in Paseo, not "Untitled".
+- **Your requests are found in long tasks.** The brief looks further back when one long turn has
+  pushed your messages out of the recent timeline. It also includes your answers to Claude's
+  questions, each with the question's last sentence.
+- **No switch when the reset is close.** If the account resets within 15 minutes, the task waits.
+- **A return is not reviewed twice.** If the original agent hits its limit after the review has
+  started, the return is closed and the stop is handled like any other. Before, the same review was
+  sent again after the reset.
 
 ## 0.4.0
 

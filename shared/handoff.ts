@@ -102,7 +102,7 @@ export function formatChain(targets: readonly FallbackTarget[]): string {
 }
 
 const MAX_REQUEST_CHARS = 700;
-const MAX_REQUESTS = 3;
+export const MAX_REQUESTS = 3;
 const MAX_TOTAL_REQUEST_CHARS = 2_000;
 const MAX_ASSISTANT_CHARS = 1_200;
 const MAX_NOTE_CHARS = 2_000;
@@ -127,11 +127,12 @@ const clip = (text: string, limit: number): string => {
   return trimmed.length > limit ? `${trimmed.slice(0, limit)}…` : trimmed;
 };
 
-/** A title is user- or model-written text and is quoted, never trusted: one line, bounded. */
+/** A path is quoted, never trusted: one line, bounded. */
 const inline = (text: string, limit: number): string => clip(text.replace(/\s+/g, " "), limit);
 
 export interface HandoffInput {
-  sourceTitle: string | null;
+  /** The stopped agent's Paseo id. It only names the agent; reading it is `conversationAgentId`. */
+  sourceAgentId: string;
   sourceProvider: string;
   /** The stopped agent's working directory; the replacement starts at the workspace root. */
   sourceCwd?: string | null;
@@ -198,7 +199,7 @@ export function briefRequests(requests: string[]): string[] {
 export function handoffPrompt(input: HandoffInput): string {
   const lines: string[] = [];
   lines.push(
-    `${HANDOFF_LEAD} (${inline(redact(input.sourceTitle ?? "untitled"), 120)}) on ${input.sourceProvider}, ` +
+    `${HANDOFF_LEAD} (Paseo agent id ${input.sourceAgentId}) on ${input.sourceProvider}, ` +
       "which stopped because that account hit its usage limit.",
   );
   lines.push(
@@ -245,7 +246,8 @@ export const chainSchema = z.string().max(400).default("");
 export interface ReturnInput {
   /** The replacement that did the work while the source was out. */
   replacementProvider: string | null;
-  replacementTitle: string | null;
+  /** The replacement's Paseo id. It only names the agent; reading it is `conversationAgentId`. */
+  replacementAgentId: string;
   /** The replacement's working directory, so its edited paths can be shown relative to it. */
   cwd?: string | null;
   /** Files the replacement edited, so the source looks there first. */
@@ -264,9 +266,8 @@ export interface ReturnInput {
  */
 export function returnPrompt(input: ReturnInput): string {
   const lines: string[] = [];
-  const who = `${inline(redact(input.replacementTitle ?? "untitled"), 120)} on ${input.replacementProvider ?? "another account"}`;
   lines.push(
-    `${RETURN_LEAD} (${who}) continued this task in the same ` +
+    `${RETURN_LEAD} (Paseo agent id ${input.replacementAgentId}) on ${input.replacementProvider ?? "another account"} continued this task in the same ` +
       "working directory. Its edits are already in the files; do not redo work that is already done.",
   );
   lines.push(
