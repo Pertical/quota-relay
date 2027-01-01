@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1
+
+- **Visible on phones.** In the iOS and Android apps, Quota Relay and its waiting count now show in
+  the sidebar's **Plugins** group. They were hidden inside the **More** menu. Desktop is unchanged.
+
 ## 0.5.0
 
 - **Switching checks quota properly.** The list order is followed exactly, skipping accounts known to

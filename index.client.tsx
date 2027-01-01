@@ -2,6 +2,7 @@ import type { PluginClientContext, PluginSidebarItemProps } from "@getpaseo/plug
 import { useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow } from "@getpaseo/plugin/client/ui";
 import { useQuery } from "@tanstack/react-query";
+import { Platform } from "react-native";
 import { listRpc, waitingJobs } from "./shared/rpc";
 import { RelayScreen, RELAY_LIST_KEY } from "./client/screen";
 import { RelaySettingsScreen } from "./client/settings";
@@ -39,6 +40,10 @@ function RelayItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
 export default function contribute(client: PluginClientContext) {
   client.addScreen({ id: SCREEN_ID, title: TITLE, Component: RelayScreen });
   client.addSettingsScreen({ id: `${SCREEN_ID}-settings`, title: TITLE, icon: RELAY_ICON, Component: RelaySettingsScreen });
-  client.addSidebarFooterItem({ id: SCREEN_ID, title: TITLE, Component: RelayItem });
+  const item = { id: SCREEN_ID, title: TITLE, Component: RelayItem };
+  // Phones put footer items inside the sidebar's More sheet, which hides the waiting count. Header
+  // items stay visible there, in the Plugins group.
+  if (Platform.OS === "ios" || Platform.OS === "android") client.addSidebarHeaderItem(item);
+  else client.addSidebarFooterItem(item);
   return () => {};
 }
