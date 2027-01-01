@@ -112,6 +112,10 @@ screen with a host picker; each host keeps its own settings, schedule and accoun
 the screen shows the selected host rather than a merged list. Any paired device can open that
 screen and switch hosts.
 
+On a phone, open the sidebar and look under **Plugins**. Paseo asks before it runs a plugin's code in
+the app, and asks again on each device after the plugin changes. Until you allow it, Quota Relay does
+not appear there.
+
 A single merged fleet view is not implemented. It would need a controller mode that polls the
 other hosts through Paseo's hosts API: plugin turn hooks do not cross hosts, so remote detection
 would be poll-based and less precise than the per-daemon hook.
