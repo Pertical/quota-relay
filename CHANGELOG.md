@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.2
+
+- **Clearer listing.** The description and overview are rewritten, with a demo, a phone screenshot
+  and a Simplified Chinese version. The plugin itself behaves the same as 0.5.1.
+
 ## 0.5.1
 
 - **Visible on phones.** In the iOS and Android apps, Quota Relay and its waiting count now show in

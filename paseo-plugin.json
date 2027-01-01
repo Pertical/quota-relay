@@ -1,13 +1,19 @@
 {
   "id": "quota-relay",
   "name": "Quota Relay",
-  "description": "Keeps agents working when a subscription runs out: resumes after the reset, or moves the task to another account with quota left.",
+  "description": "Continues Claude, Codex, Antigravity and other agents after a usage limit resets, or moves the task to another account with quota left.",
   "icon": "assets/icon.png",
   "media": [
-    "assets/media/settings.png",
-    "assets/media/screen.png"
+    "assets/media/demo.gif",
+    "assets/media/screen.png",
+    "assets/media/phone.png"
   ],
   "requirements": {
     "paseo": ">=0.17.0"
+  },
+  "translations": {
+    "zh-CN": {
+      "description": "在用量上限重置后让 Claude、Codex、Antigravity 等智能体继续工作，或把任务转到仍有额度的其他账号。"
+    }
   }
 }
