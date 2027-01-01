@@ -1,20 +1,29 @@
 # Quota Relay
 
-A [Paseo](https://paseo.sh) plugin that keeps work moving when a subscription runs out. When an
-agent stops at a usage limit, Quota Relay continues the same agent after the reset. If you have
-another account with quota left, it can move the task there straight away instead; when the
-original account comes back, it can return the original session to review that work.
+**Your coding agent hit its usage limit. Quota Relay picks the work back up when the limit resets.**
 
-It reads no credentials, makes no network calls and runs no processes. It reads the agent
-timeline Paseo already has, waits, and asks Paseo to send a message.
+![An agent hits its limit, waits, and continues after the reset. With account switching on, the task moves to Codex instead.](assets/media/demo.gif)
+
+A [Paseo](https://paseo.sh) plugin for Claude, Codex, Antigravity and other agents.
+
+- **No setup to resume.** It reads the reset time from the provider's message and continues the same
+  agent once it has passed.
+- **Or don't wait.** Optionally, move the task to another account or provider with quota left. The
+  original agent can review the work when it is back.
+- **Check it from your phone.** See what is waiting and when it continues, and resume or cancel it.
+- **No credentials, network calls or extra processes.** It uses what Paseo already has. Switching
+  accounts sends a short brief to the provider you chose; see [Privacy](#privacy).
 
 ## Install
 
 ```bash
-paseo plugin install github:Pertical/quota-relay
+paseo plugin add pertical/quota-relay
 ```
 
-Requires Paseo 0.17 or newer, with plugins enabled in **Settings → Plugins**.
+Or find **Quota Relay** in Paseo's plugin gallery. It requires Paseo 0.17 or newer, with plugins
+enabled in **Settings → Plugins**. If it saves you a wait, a star helps others find it. If it misses
+a limit, please [open an issue](https://github.com/Pertical/quota-relay/issues) with the provider's
+exact message.
 
 ## Use
 
@@ -102,7 +111,7 @@ Quota Relay runs inside each Paseo daemon, so install it on every daemon whose a
 covered. A headless Linux daemon works the same way:
 
 ```bash
-paseo --host ssh://user@build-box plugin install github:Pertical/quota-relay
+paseo --host ssh://user@build-box plugin add pertical/quota-relay
 ```
 
 The daemon runs the hooks and the timer; the app is only the screen. After a daemon restart, a

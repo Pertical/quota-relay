@@ -1,16 +1,28 @@
 {
   "name": "quota-relay",
-  "version": "0.5.1",
-  "description": "Keeps agents working when a subscription runs out: resumes after the reset, or moves the task to another account with quota left.",
+  "version": "0.5.2",
+  "description": "Continues Claude, Codex, Antigravity and other agents after a usage limit resets, or moves the task to another account with quota left.",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Pertical/quota-relay.git"
   },
+  "homepage": "https://paseo.sh/plugins/pertical/quota-relay",
+  "keywords": [
+    "paseo",
+    "paseo-plugin",
+    "claude-code",
+    "codex",
+    "antigravity",
+    "usage-limit",
+    "rate-limit",
+    "ai-agents"
+  ],
   "files": [
     "paseo-plugin.json",
     "README.md",
     "OVERVIEW.md",
+    "OVERVIEW.*.md",
     "CHANGELOG.md",
     "LICENSE",
     "index.client.tsx",
