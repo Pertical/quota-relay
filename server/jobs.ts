@@ -48,6 +48,14 @@ export const JobSchema = z.object({
   transient: z.boolean().optional(),
   /** Why a resume waits. Absent means a usage limit. */
   cause: z.enum(["connection"]).optional(),
+  /** When the limit was hit. Present only on a limit whose quota may come back early. */
+  stoppedAt: z.string().optional(),
+  /** The model that ran out, when known. */
+  model: z.string().optional(),
+  /** Set once usage data showed this quota used up, so a later reading with quota is a real change. */
+  seenSpent: z.boolean().optional(),
+  /** Set when quota came back before the stated reset and the continue was moved up. */
+  early: z.boolean().optional(),
   scope: z.enum(["session", "weekly", "daily", "model", "unknown"]).optional(),
 });
 

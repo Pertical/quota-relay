@@ -4,7 +4,8 @@ import { appendHistory, readHistory } from "./history";
 import { recentHistory, type HistoryEntry } from "../shared/history";
 import { isConnectionFailure } from "../shared/connection";
 import { coversWholeAccount, isLimitNotice, isStructuredLimit, isSubscriptionLimit, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
-import { rankTargets } from "../shared/headroom";
+import { rankTargets, targetHeadroom } from "../shared/headroom";
+import { separateQuota, sharesQuota } from "../shared/early";
 import { parseUsage, reconcileAccountsWithUsage, type UsageInfo } from "../shared/usage";
 import { DEFAULT_PROMPT, RECONNECT_PROMPT, type Settings } from "../shared/settings";
 import { pruneJobs, readJobs, writeJobs, type Job } from "./jobs";
@@ -63,6 +64,8 @@ export interface AgentSnapshot {
   workspaceId?: string | null;
   cwd?: string | null;
   metadata?: Record<string, unknown> | null;
+  model?: string | null;
+  runtimeInfo?: { model?: string | null } | null;
 }
 
 type ProviderEntry = { provider?: unknown; models?: unknown; status?: unknown; enabled?: unknown } | null;
@@ -168,6 +171,8 @@ export interface TurnEvent {
     background?: boolean;
     /** Set on a sub-agent. Its parent owns the task, so it is never replaced by a handoff. */
     parentAgentId?: string | null;
+    /** Filled in by the engine; Paseo's turn event does not carry it. */
+    model?: string | null;
   };
   turnId: string | null;
   outcome:
@@ -196,6 +201,28 @@ const RECLAIM_RETRY_MS = 60_000;
 
 const resetsSoon = (reset: Date | null, now: Date): boolean =>
   reset !== null && reset.getTime() - now.getTime() <= RESET_SOON_MS;
+
+/** The model an agent runs, or null when it uses the provider's default or the host does not say. */
+const modelOf = (agent: AgentSnapshot | null | undefined): string | null =>
+  agent?.model ?? agent?.runtimeInfo?.model ?? null;
+
+/**
+ * A continue that may be moved up when quota comes back before the stated reset. Only the first try
+ * may: if the early signal was wrong, the stop it causes waits for the reset the provider states.
+ */
+const canComeEarly = (job: Job, now: Date): boolean =>
+  job.kind === "resume" &&
+  job.status === "pending" &&
+  !job.cause &&
+  !job.early &&
+  job.attempts === 0 &&
+  job.stoppedAt !== undefined &&
+  Date.parse(job.dueAt) > now.getTime() + MAX_JITTER_MS;
+
+const limitHit = (now: Date, model: string | null | undefined): Pick<Job, "stoppedAt" | "model"> => ({
+  stoppedAt: now.toISOString(),
+  ...(model ? { model } : {}),
+});
 
 const jitter = (): number => Math.floor(Math.random() * MAX_JITTER_MS);
 
@@ -226,6 +253,8 @@ interface TurnContext {
   reasoning: number;
   /** The assistant message the turn ended on; null when anything else came after it. */
   ending: string | null;
+  /** When the turn's first item appeared, when the host reports times. */
+  startedAt: number | null;
 }
 
 interface TimelineItem {
@@ -474,7 +503,7 @@ export function createEngine(
 
   /** The turn's own items. Reads one whole turn and keeps it only when it is this turn. */
   async function readTurn(api: EngineApi, agentId: string, turnId: string | null): Promise<TurnContext> {
-    const context: TurnContext = { user: [], assistant: [], errors: [], toolCalls: 0, reasoning: 0, ending: null };
+    const context: TurnContext = { user: [], assistant: [], errors: [], toolCalls: 0, reasoning: 0, ending: null, startedAt: null };
     if (!turnId) return context;
     let introduced = false;
     try {
@@ -484,6 +513,8 @@ export function createEngine(
         if (!item) continue;
         // Older payloads omit turnId; a payload that names another turn is stale and skipped.
         if (typeof item.turnId === "string" && item.turnId !== turnId) continue;
+        const at = typeof item.timestamp === "string" ? Date.parse(item.timestamp) : Number.NaN;
+        if (Number.isFinite(at) && (context.startedAt === null || at < context.startedAt)) context.startedAt = at;
         if (item.type === "assistant_message" && typeof item.text === "string") {
           const text = item.text.trim();
           if (text && !item.text.startsWith(SYSTEM_ERROR_PREFIX)) {
@@ -676,7 +707,7 @@ export function createEngine(
     try {
       const live = await withTimeout(api.agents.ref(event.agent.id).refresh(), TITLE_LOOKUP_MS, "refresh");
       const title = sessionDisplayName(live?.project?.workspaceName, event.agent.title ?? live?.agent?.title);
-      return { ...event, agent: { ...event.agent, title } };
+      return { ...event, agent: { ...event.agent, title, model: modelOf(live?.agent) } };
     } catch (error) {
       console.error(`[quota-relay] could not read the name of ${event.agent.id}`, codeOf(error));
       return event;
@@ -791,6 +822,79 @@ export function createEngine(
     const own = coolingUntil(free, provider, now);
     if (own) return own;
     return new Date(now.getTime() + FALLBACK_DELAY_MS);
+  }
+
+  /** Moves matching continues up to now, because their quota came back before the stated reset. */
+  async function bringForward(match: (job: Job) => boolean, now: Date, why: string): Promise<void> {
+    await serialize(async () => {
+      let moved = false;
+      for (const job of await jobs()) {
+        if (!canComeEarly(job, now) || !match(job)) continue;
+        job.dueAt = new Date(now.getTime() + jitter()).toISOString();
+        job.early = true;
+        moved = true;
+        console.error(`[quota-relay] ${job.provider} has quota before its stated reset (${why}); continuing ${job.agentId}`);
+      }
+      if (moved) await saveJobs();
+    });
+  }
+
+  /**
+   * Watches the accounts of waiting agents in Paseo's usage data. Only a change from used up to quota
+   * left counts: a limit the data does not show would otherwise look free from the start.
+   */
+  async function checkEarlyResets(api: EngineApi, now: Date): Promise<void> {
+    const waiting = (await jobs()).filter((job) => canComeEarly(job, now));
+    if (waiting.length === 0) return;
+    const usage = await usageSnapshot(api, { maxAgeMs: 60_000, timeoutMs: 3_000 });
+    if (!usage) return;
+    const quotaOf = (job: Job) => targetHeadroom(usage, { provider: job.provider, model: job.model ?? null }, { now }).state;
+    const spent = waiting.filter((job) => !job.seenSpent && quotaOf(job) === "spent");
+    if (spent.length > 0) {
+      await serialize(async () => {
+        const ids = new Set(spent.map((job) => job.agentId));
+        for (const job of await jobs()) if (ids.has(job.agentId) && canComeEarly(job, now)) job.seenSpent = true;
+        await saveJobs();
+      });
+    }
+    await bringForward((job) => job.seenSpent === true && quotaOf(job) === "room", now, "usage data");
+  }
+
+  /** A completed turn shows its account has quota: clears the cooldown and frees waiting agents. */
+  async function quotaWorks(api: EngineApi, event: TurnEvent, turn: TurnContext, now: Date): Promise<void> {
+    const provider = event.agent.provider;
+    const cooling = (await accounts())[provider];
+    const waiting = (await jobs()).some((job) => job.provider === provider && canComeEarly(job, now));
+    if (!(cooling && isCooling({ [provider]: cooling }, provider, now)) && !waiting) return;
+    const refreshed = await withTimeout(api.agents.ref(event.agent.id).refresh(), TITLE_LOOKUP_MS, "refresh").catch(() => null);
+    const model = modelOf(refreshed?.agent);
+    // A turn already running when the limit hit can still finish; that proves nothing.
+    const startedAfter = (at: string): boolean => turn.startedAt !== null && turn.startedAt > Date.parse(at);
+
+    await serialize(async () => {
+      const current = await accounts();
+      const cooldown = current[provider];
+      if (!cooldown || separateQuota(provider, cooldown.model, model)) return;
+      if (turn.startedAt !== null && !startedAfter(cooldown.updatedAt)) return;
+      const next = dropAccount(current, provider);
+      state.accounts = next;
+      usageCache = null;
+      await writeAccounts(next, store?.accounts).catch((error) =>
+        console.error("[quota-relay] could not save accounts", codeOf(error)),
+      );
+      console.error(`[quota-relay] cleared cooldown for ${provider}: turn completed`);
+    });
+    // Without knowing the model, the finished turn may have used other quota.
+    if (!refreshed?.agent) return;
+    await bringForward(
+      (job) =>
+        job.provider === provider &&
+        job.agentId !== event.agent.id &&
+        sharesQuota(provider, job.model, model) &&
+        startedAfter(job.stoppedAt as string),
+      now,
+      "another agent finished a turn",
+    );
   }
 
   /** The replacement agents a handoff chain produced, in order. A missing row ends the walk. */
@@ -1423,9 +1527,10 @@ export function createEngine(
 
     if (returning) {
       if (notice && structured && coversWholeAccount(event.agent.provider, limitScope(notice))) {
+        const source = await api.agents.ref(event.agent.id).refresh().catch(() => null);
         await serialize(async () => {
           const current = await accounts();
-          const next = recordAccount(current, event.agent.provider, parseResetAt(notice, now), limitScope(notice), now);
+          const next = recordAccount(current, event.agent.provider, parseResetAt(notice, now), limitScope(notice), now, modelOf(source?.agent));
           if (next !== current) {
             state.accounts = next;
             usageCache = null;
@@ -1434,19 +1539,8 @@ export function createEngine(
             );
           }
         });
-      } else if (turnSucceeded && isCooling(await accounts(), event.agent.provider, now)) {
-        await serialize(async () => {
-          const current = await accounts();
-          const next = dropAccount(current, event.agent.provider);
-          if (next !== current) {
-            state.accounts = next;
-            usageCache = null;
-            await writeAccounts(next, store?.accounts).catch((error) =>
-              console.error("[quota-relay] could not save accounts", codeOf(error)),
-            );
-            console.error(`[quota-relay] cleared cooldown for ${event.agent.provider}: turn completed`);
-          }
-        });
+      } else if (turnSucceeded) {
+        await quotaWorks(api, event, turn, now);
       }
       if (event.outcome.kind === "completed" && !structured) {
         if (!(await reclaim(api, returning))) await markReviewDone(returning, now);
@@ -1459,20 +1553,7 @@ export function createEngine(
     if (notice || disconnected) event = await withSessionName(api, event);
 
     if (!notice) {
-      if (turnSucceeded && isCooling(await accounts(), event.agent.provider, now)) {
-        await serialize(async () => {
-          const current = await accounts();
-          const next = dropAccount(current, event.agent.provider);
-          if (next !== current) {
-            state.accounts = next;
-            usageCache = null;
-            await writeAccounts(next, store?.accounts).catch((error) =>
-              console.error("[quota-relay] could not save accounts", codeOf(error)),
-            );
-            console.error(`[quota-relay] cleared cooldown for ${event.agent.provider}: turn completed`);
-          }
-        });
-      }
+      if (turnSucceeded) await quotaWorks(api, event, turn, now);
       if (disconnected && !(await handedOff(event.agent))) {
         await scheduleResume(api, event, now, { cause: "connection" });
       }
@@ -1487,7 +1568,7 @@ export function createEngine(
     if (structured && coversWholeAccount(provider, limitScope(notice))) {
       await serialize(async () => {
         const current = await accounts();
-        const next = recordAccount(current, provider, reset, limitScope(notice), now);
+        const next = recordAccount(current, provider, reset, limitScope(notice), now, event.agent.model);
         if (next !== current) {
           state.accounts = next;
           usageCache = null;
@@ -1634,7 +1715,7 @@ export function createEngine(
           status: "pending",
           sentAt: null,
           returnedAt: null,
-          ...(stop.cause ? { cause: stop.cause } : {}),
+          ...(stop.cause ? { cause: stop.cause } : stop.transient ? {} : limitHit(now, event.agent.model)),
         },
       ];
       await saveJobs();
@@ -1677,6 +1758,7 @@ export function createEngine(
       }
       const now = new Date();
       await reconcileCoolingAccounts(api, now, { maxAgeMs: 60_000, timeoutMs: 3_000 });
+      await checkEarlyResets(api, now);
 
       const current = await jobs();
       const perAccount = new Map<string, number>();
@@ -1809,7 +1891,7 @@ export function createEngine(
               title: target.title,
               provider: job.provider,
               outcome: "resumed",
-              detail: target.cause === "connection" ? "after a connection failure" : null,
+              detail: target.cause === "connection" ? "after a connection failure" : target.early ? "the limit reset early" : null,
             });
           });
           console.error(`[quota-relay] continued ${job.agentId}`);
@@ -2027,7 +2109,7 @@ export function createEngine(
           );
           if (!stillConfirm || list.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) return;
           const currentAccounts = await accounts();
-          const next = recordAccount(currentAccounts, job.provider, reset, scope, now);
+          const next = recordAccount(currentAccounts, job.provider, reset, scope, now, modelOf(snapshot));
           if (next !== currentAccounts) {
             state.accounts = next;
             usageCache = null;
@@ -2078,6 +2160,7 @@ export function createEngine(
               status: "pending",
               sentAt: null,
               returnedAt: null,
+              ...(job.transient ? {} : limitHit(now, modelOf(snapshot))),
             },
           ];
           await saveJobs();
@@ -2096,6 +2179,7 @@ export function createEngine(
           target.kind = "resume";
           target.dueAt = new Date(waitUntil.getTime() + jitter()).toISOString();
           target.baseline = snapshot.lastUserMessageAt ?? now.toISOString();
+          if (!target.transient) Object.assign(target, limitHit(now, modelOf(snapshot)));
           await saveJobs();
           return true;
         });

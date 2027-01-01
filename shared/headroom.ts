@@ -34,7 +34,17 @@ function leftIn(window: UsageWindowInfo, now: Date): number | null {
   return Number.isFinite(reset) && reset <= now.getTime() ? 100 : window.remainingPct;
 }
 
+/** False for a window that meters only other models. Without a model, every window may apply. */
+export function windowApplies(window: UsageWindowInfo, provider: string, model: string | null | undefined): boolean {
+  if (!model) return true;
+  const names = windowNames(window);
+  const selector = `${provider}/${model}`.toLowerCase();
+  return names.length === 0 || names.some((name) => selector.includes(name));
+}
+
 function reportHeadroom(info: UsageInfo, target: FallbackTarget, now: Date): Headroom {
+  // A failed report may still carry figures, but not current ones.
+  if (info.status && info.status !== "available") return UNKNOWN;
   const windows: UsageWindowInfo[] =
     info.windows && info.windows.length > 0
       ? info.windows

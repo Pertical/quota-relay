@@ -9,7 +9,13 @@ const FileSchema = z.object({
   version: z.literal(1),
   accounts: z.record(
     z.string(),
-    z.object({ resetAt: z.string(), scope: z.string().optional(), updatedAt: z.string() }),
+    z.object({
+      resetAt: z.string(),
+      scope: z.string().optional(),
+      updatedAt: z.string(),
+      model: z.string().optional(),
+      seenSpent: z.boolean().optional(),
+    }),
   ),
 });
 

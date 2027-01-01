@@ -52,6 +52,10 @@ order, with `/model` to pick a model and a thinking level in parentheses after a
   `in 2 hours 10 minutes`, compact durations like `49h49m16s`, and `resets 3pm (Asia/Tokyo)` all
   work. At that time, plus up to a minute of jitter, it sends one continue prompt. Up to three
   tries per stop.
+- **Surprise resets.** If quota comes back before the stated reset, the agent continues then. Quota
+  Relay notices when Paseo's usage data goes from used up to quota left, or when another agent
+  finishes a new turn on the same account and model. Paseo refreshes Antigravity's usage only when
+  you press **Refresh** in Usage, so there it relies on that or on another agent's turn.
 - **Rate-limit blips.** A bare `429 Too Many Requests` with no reset is not a used-up
   subscription. It waits two minutes on the same agent and never switches accounts.
 - **Connection failures.** Off by default. Turn on **Also resume after a connection failure** to

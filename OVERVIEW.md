@@ -48,6 +48,9 @@ code on each device first.
 
 - It sends one continue prompt within about a minute of the stated reset, and tries up to three
   times per stop.
+- If quota comes back early, such as a surprise reset, it continues then. It notices from Paseo's usage
+  data, or when another agent finishes a new turn on the same account and model. Antigravity's usage
+  only updates when you press **Refresh** in Usage.
 - A short rate limit with no reset time waits two minutes on the same agent and never switches.
 - Billing, credit and context-window stops are ignored.
 - If a limit only appears in the agent's own text, it asks you to confirm before doing anything.

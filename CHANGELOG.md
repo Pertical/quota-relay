@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Catches surprise resets.** When quota comes back before the stated reset, such as a holiday reset
+  or a reset card, a waiting agent continues then instead of waiting out the original time. It is
+  noticed when Paseo's usage data goes from used up to quota left, or when another agent finishes a
+  new turn on the same account and model. Recent activity shows "the limit reset early". Each stop
+  continues early at most once; if the limit is still there, the agent waits for the stated reset.
+- **Antigravity's separate quotas are kept apart.** With its Claude and GPT quota used up, a Gemini
+  reset was missed, or the wait was moved to the other quota's weekly reset.
+- **Early resets are seen when another account's usage is old.** Paseo dates its usage list by the
+  oldest report, so an Antigravity reading from hours ago hid fresh Claude and Codex ones.
+- **A turn that began before the limit no longer marks the account as free.**
+
 ## 0.5.2
 
 - **Clearer listing.** The description and overview are rewritten, with a demo, a phone screenshot

@@ -150,7 +150,7 @@ test("reconcileAccountsWithUsage clears stale cooldowns only from fresh refilled
     fetchedAt: "2026-12-23T13:55:00.000Z",
     providers: [{ providerId: "claude", status: "available", windows: [{ id: "five_hour", label: "5-hour", remainingPct: 2 }] }],
   });
-  assert.equal(reconcileAccountsWithUsage(base, tiny, now), base);
+  assert.deepEqual(reconcileAccountsWithUsage(base, tiny, now), { claude: { ...base.claude, seenSpent: true } });
 
   // Weekly spent blocks clearing a session cooldown.
   const weeklySpent = parseUsage({

@@ -1,4 +1,5 @@
 import type { AccountState, Accounts } from "./accounts";
+import { targetHeadroom, windowApplies } from "./headroom";
 import { MAX_RESET_HORIZON_MS, type LimitScope } from "./limit";
 
 export interface UsageWindowInfo {
@@ -131,6 +132,7 @@ export function reconcileAccountWithUsage(
   state: AccountState,
   info: UsageInfo | undefined,
   now: Date,
+  provider = "",
 ): "clear" | { resetAt: string } | "keep" {
   if (!info) return "keep";
   if (info.status && info.status !== "available") return "keep";
@@ -146,7 +148,10 @@ export function reconcileAccountWithUsage(
     info.windows && info.windows.length > 0
       ? info.windows
       : [{ id: "", label: "", summary: true, remainingPct: info.remainingPct, resetsAt: info.resetsAt }];
-  const numeric = rawWindows.filter((window) => window.remainingPct !== null);
+  // A window for other models says nothing about the one that ran out.
+  const numeric = rawWindows.filter(
+    (window) => window.remainingPct !== null && windowApplies(window, provider, state.model),
+  );
   if (numeric.length === 0) return "keep";
 
   const scope: LimitScope = state.scope ?? "unknown";
@@ -158,7 +163,11 @@ export function reconcileAccountWithUsage(
     const relevant =
       scoped.find((window) => blockingSpent.includes(window)) ??
       (blockingSpent.length === 1 ? blockingSpent[0] : null);
-    if (relevant?.resetsAt) {
+    // Without the model, a window for one vendor's models may not be the one that ran out.
+    const certain =
+      relevant !== null &&
+      (scope === "model" || state.model !== undefined || windowApplies(relevant, provider, "unknown"));
+    if (certain && relevant.resetsAt) {
       const newResetMs = Date.parse(relevant.resetsAt);
       if (
         Number.isFinite(newResetMs) &&
@@ -189,13 +198,25 @@ export function reconcileAccountsWithUsage(
 ): Accounts {
   let changed = false;
   const next: Accounts = {};
-  for (const [provider, state] of Object.entries(accounts)) {
+  for (const [provider, recorded] of Object.entries(accounts)) {
+    let state = recorded;
     const at = Date.parse(state.resetAt);
     if (!Number.isFinite(at) || at <= now.getTime()) {
       changed = true;
       continue;
     }
-    const decision = reconcileAccountWithUsage(state, usage.get(provider), now);
+    // Hosts stamp a usage list with the age of its oldest report, so one account that is rarely
+    // refreshed makes every other look stale. Going from used up to quota left needs no timestamp.
+    const { state: quota } = targetHeadroom(usage, { provider, model: state.model ?? null }, { now });
+    if (quota === "room" && state.seenSpent) {
+      changed = true;
+      continue;
+    }
+    if (quota === "spent" && !state.seenSpent) {
+      changed = true;
+      state = { ...state, seenSpent: true };
+    }
+    const decision = reconcileAccountWithUsage(state, usage.get(provider), now, provider);
     if (decision === "clear") {
       changed = true;
       continue;
