@@ -1,5 +1,5 @@
 import type { AccountState, Accounts } from "./accounts";
-import { targetHeadroom, windowApplies } from "./headroom";
+import { reportFor, targetHeadroom, windowApplies } from "./headroom";
 import { MAX_RESET_HORIZON_MS, type LimitScope } from "./limit";
 
 export interface UsageWindowInfo {
@@ -195,6 +195,7 @@ export function reconcileAccountsWithUsage(
   accounts: Accounts,
   usage: Map<string, UsageInfo>,
   now: Date,
+  hostProviders: ReadonlySet<string> | null = null,
 ): Accounts {
   let changed = false;
   const next: Accounts = {};
@@ -206,8 +207,13 @@ export function reconcileAccountsWithUsage(
       continue;
     }
     // Hosts stamp a usage list with the age of its oldest report, so one account that is rarely
-    // refreshed makes every other look stale. Going from used up to quota left needs no timestamp.
-    const { state: quota } = targetHeadroom(usage, { provider, model: state.model ?? null }, { now });
+    // refreshed makes every other look stale. Going from used up to quota left needs no timestamp,
+    // as long as the report actually shows quota left rather than an elapsed cached reset.
+    const { state: quota } = targetHeadroom(
+      usage,
+      { provider, model: state.model ?? null },
+      { hostProviders, now, assumeResetElapsed: false },
+    );
     if (quota === "room" && state.seenSpent) {
       changed = true;
       continue;
@@ -216,7 +222,7 @@ export function reconcileAccountsWithUsage(
       changed = true;
       state = { ...state, seenSpent: true };
     }
-    const decision = reconcileAccountWithUsage(state, usage.get(provider), now, provider);
+    const decision = reconcileAccountWithUsage(state, reportFor(usage, provider, hostProviders), now, provider);
     if (decision === "clear") {
       changed = true;
       continue;

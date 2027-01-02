@@ -27,9 +27,11 @@ function windowNames(window: UsageWindowInfo): string[] {
   return names.map((name) => name.toLowerCase());
 }
 
-/** What is left in a window, counting one whose reset has passed since the report as refilled. */
-function leftIn(window: UsageWindowInfo, now: Date): number | null {
-  if (window.remainingPct === null || window.remainingPct >= MIN_HEADROOM_PCT) return window.remainingPct;
+/** What is left in a window, optionally counting one whose reset has passed as refilled. */
+function leftIn(window: UsageWindowInfo, now: Date, assumeResetElapsed = true): number | null {
+  if (!assumeResetElapsed || window.remainingPct === null || window.remainingPct >= MIN_HEADROOM_PCT) {
+    return window.remainingPct;
+  }
   const reset = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
   return Number.isFinite(reset) && reset <= now.getTime() ? 100 : window.remainingPct;
 }
@@ -42,7 +44,7 @@ export function windowApplies(window: UsageWindowInfo, provider: string, model: 
   return names.length === 0 || names.some((name) => selector.includes(name));
 }
 
-function reportHeadroom(info: UsageInfo, target: FallbackTarget, now: Date): Headroom {
+function reportHeadroom(info: UsageInfo, target: FallbackTarget, now: Date, assumeResetElapsed = true): Headroom {
   // A failed report may still carry figures, but not current ones.
   if (info.status && info.status !== "available") return UNKNOWN;
   const windows: UsageWindowInfo[] =
@@ -57,7 +59,7 @@ function reportHeadroom(info: UsageInfo, target: FallbackTarget, now: Date): Hea
   let undecided = false;
   for (const window of windows) {
     if (OTHER_PRODUCT.test(`${window.id} ${window.label}`)) continue;
-    const left = leftIn(window, now);
+    const left = leftIn(window, now, assumeResetElapsed);
     if (left === null) continue;
     const names = windowNames(window);
     if (names.length > 0 && !names.some((name) => selector.includes(name))) {
@@ -82,7 +84,7 @@ function reportHeadroom(info: UsageInfo, target: FallbackTarget, now: Date): Hea
  * provider has a longer id (`deepseek-harness-native`). That report is used only when no provider on
  * this host owns the shorter id: with both `claude` and `claude-work`, `claude` is another account.
  */
-function reportFor(
+export function reportFor(
   usage: Map<string, UsageInfo>,
   provider: string,
   hostProviders: ReadonlySet<string> | null,
@@ -98,13 +100,15 @@ function reportFor(
 export function targetHeadroom(
   usage: Map<string, UsageInfo>,
   target: FallbackTarget,
-  options: { hostProviders?: ReadonlySet<string> | null; now?: Date } = {},
+  options: { hostProviders?: ReadonlySet<string> | null; now?: Date; assumeResetElapsed?: boolean } = {},
 ): Headroom {
   const info = reportFor(usage, target.provider, options.hostProviders ?? null);
   if (!info) return UNKNOWN;
   // Paseo reports several logins of one provider under the same id, without saying which one an
   // agent would use. Only an answer they all share is an answer.
-  const verdicts = [info, ...(info.others ?? [])].map((report) => reportHeadroom(report, target, options.now ?? new Date()));
+  const verdicts = [info, ...(info.others ?? [])].map((report) =>
+    reportHeadroom(report, target, options.now ?? new Date(), options.assumeResetElapsed ?? true),
+  );
   const [first] = verdicts;
   if (verdicts.some((verdict) => verdict.state !== first.state)) return UNKNOWN;
   const known = verdicts.map((verdict) => verdict.remainingPct).filter((left): left is number => left !== null);

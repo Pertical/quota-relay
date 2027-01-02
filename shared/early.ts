@@ -22,7 +22,7 @@ export function sharesQuota(provider: string, a: string | null | undefined, b: s
     const meter = antigravityMeter(a);
     return meter !== null && meter === antigravityMeter(b);
   }
-  return (a ?? null) === (b ?? null);
+  return Boolean(a && b) && a === b;
 }
 
 /** Whether two models are known to draw on different quota, so one says nothing about the other. */

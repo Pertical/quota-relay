@@ -918,7 +918,7 @@ test("automatic returns stop after repeated unreadable reply checks", async () =
 test("a handoff record whose replacements are all archived is dropped instead of polled forever", async () => {
   const path = join(dir, "return-replacements-gone.json");
   await writeJobs([handoffJob()], path);
-  const { api, sent } = fakeApi({
+  const { api, sent, metadata } = fakeApi({
     "agent-a": { provider: "claude", status: "idle" },
     "agent-b": { provider: "copilot/auto", archivedAt: new Date().toISOString() },
   });
@@ -928,6 +928,7 @@ test("a handoff record whose replacements are all archived is dropped instead of
 
   assert.equal(sent.length, 0);
   assert.equal((await readJobs(path)).length, 0);
+  assert.ok(metadata.some((row) => row.agentId === "agent-a" && row.patch[HANDED_OFF_KEY] === null));
 });
 
 test("an antigravity synthetic quota reply during review keeps the replacement and records cooldown", async () => {

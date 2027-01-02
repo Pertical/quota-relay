@@ -230,6 +230,162 @@ function zonedInstant(zone: string, hour: number, minute: number, now: Date): Da
   return first.getTime() > now.getTime() ? first : build(1);
 }
 
+const MONTHS: Record<string, number> = {
+  jan: 1, january: 1,
+  feb: 2, february: 2,
+  mar: 3, march: 3,
+  apr: 4, april: 4,
+  may: 5,
+  jun: 6, june: 6,
+  jul: 7, july: 7,
+  aug: 8, august: 8,
+  sep: 9, sept: 9, september: 9,
+  oct: 10, october: 10,
+  nov: 11, november: 11,
+  dec: 12, december: 12,
+};
+
+const WEEKDAYS: Record<string, number> = {
+  sun: 0, sunday: 0,
+  mon: 1, monday: 1,
+  tue: 2, tues: 2, tuesday: 2,
+  wed: 3, wednesday: 3,
+  thu: 4, thur: 4, thurs: 4, thursday: 4,
+  fri: 5, friday: 5,
+  sat: 6, saturday: 6,
+};
+
+const RESET_PREFIX = "(?:resets?|renews?|available again|try again)(?:\\s+(?:at|on|after))?\\s+";
+const MONTH_PAT = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
+const WEEKDAY_PAT = "(?:sun(?:day)?|mon(?:day)?|tues?(?:day)?|wed(?:nesday)?|thurs?(?:day)?|fri(?:day)?|sat(?:urday)?)";
+const DATE_TIME_SEP = "(?:\\s*,\\s*|\\s+)(?:at\\s+)?";
+const CLOCK_TAIL = "(?:(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)\\b|(\\d{1,2}):(\\d{2})\\b)";
+
+const MONTH_DAY_CLOCK = new RegExp(
+  `${RESET_PREFIX}(?:${WEEKDAY_PAT},?\\s+)?(${MONTH_PAT})\\s+(\\d{1,2})(?:,\\s*(\\d{4}))?${DATE_TIME_SEP}${CLOCK_TAIL}`,
+  "i",
+);
+const DAY_MONTH_CLOCK = new RegExp(
+  `${RESET_PREFIX}(?:${WEEKDAY_PAT},?\\s+)?(\\d{1,2})\\s+(${MONTH_PAT})(?:,?\\s+(\\d{4}))?${DATE_TIME_SEP}${CLOCK_TAIL}`,
+  "i",
+);
+const WEEKDAY_CLOCK = new RegExp(`${RESET_PREFIX}(${WEEKDAY_PAT})${DATE_TIME_SEP}${CLOCK_TAIL}`, "i");
+
+function validCalendarDate(year: number, month: number, day: number): boolean {
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
+function wallTime(zone: string | null, year: number, month: number, day: number, hour: number, minute: number): Date {
+  if (zone) {
+    try {
+      const guess = Date.UTC(year, month - 1, day, hour, minute);
+      let candidate = new Date(guess - offsetMs(zone, new Date(guess)));
+      // The offset at the candidate can differ across a DST boundary; one refinement is enough.
+      candidate = new Date(guess - offsetMs(zone, candidate));
+      return candidate;
+    } catch {
+      // An unusable zone falls back to local time below.
+    }
+  }
+  return new Date(year, month - 1, day, hour, minute, 0, 0);
+}
+
+function todayParts(zone: string | null, now: Date): { year: number; month: number; day: number; weekday: number } {
+  if (zone) {
+    try {
+      const parts = new Intl.DateTimeFormat("en-US", {
+        timeZone: zone,
+        year: "numeric",
+        month: "numeric",
+        day: "numeric",
+        weekday: "short",
+      }).formatToParts(now);
+      const value = (type: string): string => parts.find((part) => part.type === type)?.value ?? "";
+      const weekday = WEEKDAYS[value("weekday").toLowerCase()];
+      if (weekday !== undefined) {
+        return { year: Number(value("year")), month: Number(value("month")), day: Number(value("day")), weekday };
+      }
+    } catch {
+      // Fall back to local date parts.
+    }
+  }
+  return { year: now.getFullYear(), month: now.getMonth() + 1, day: now.getDate(), weekday: now.getDay() };
+}
+
+function parseClockTime(
+  hour12: string | undefined,
+  minute12: string | undefined,
+  meridiemText: string | undefined,
+  hour24: string | undefined,
+  minute24: string | undefined,
+): { hour: number; minute: number } | null {
+  if (meridiemText && hour12 !== undefined) {
+    let hour = Number(hour12);
+    const minute = minute12 ? Number(minute12) : 0;
+    if (hour < 1 || hour > 12 || minute > 59) return null;
+    const meridiem = meridiemText.toLowerCase();
+    if (meridiem === "pm" && hour < 12) hour += 12;
+    if (meridiem === "am" && hour === 12) hour = 0;
+    return { hour, minute };
+  }
+  if (hour24 === undefined || minute24 === undefined) return null;
+  const hour = Number(hour24);
+  const minute = Number(minute24);
+  if (hour > 23 || minute > 59) return null;
+  return { hour, minute };
+}
+
+/**
+ * Date- and weekday-qualified clock times such as `resets Jan 6, 10am (Asia/Shanghai)`,
+ * `resets 6 Jan at 14:00`, `resets Tue, Jan 6 at 10am`, or `resets Mon 10am`.
+ */
+function calendarClock(text: string, now: Date): Date | null {
+  const monthDay = MONTH_DAY_CLOCK.exec(text);
+  const dayMonth = monthDay ? null : DAY_MONTH_CLOCK.exec(text);
+  const dateMatch = monthDay ?? dayMonth;
+  if (dateMatch) {
+    const monthText = (monthDay ? dateMatch[1] : dateMatch[2]).toLowerCase();
+    const dayText = monthDay ? dateMatch[2] : dateMatch[1];
+    const month = MONTHS[monthText];
+    const day = Number(dayText);
+    const explicitYear = dateMatch[3] ? Number(dateMatch[3]) : null;
+    const time = parseClockTime(dateMatch[4], dateMatch[5], dateMatch[6], dateMatch[7], dateMatch[8]);
+    if (!month || !time) return null;
+    const zone = statedZone(text, (dateMatch.index ?? 0) + dateMatch[0].length);
+    if (explicitYear !== null) {
+      return validCalendarDate(explicitYear, month, day)
+        ? wallTime(zone, explicitYear, month, day, time.hour, time.minute)
+        : null;
+    }
+    const today = todayParts(zone, now);
+    if (validCalendarDate(today.year, month, day)) {
+      const candidate = wallTime(zone, today.year, month, day, time.hour, time.minute);
+      if (candidate.getTime() > now.getTime()) return candidate;
+    }
+    return validCalendarDate(today.year + 1, month, day)
+      ? wallTime(zone, today.year + 1, month, day, time.hour, time.minute)
+      : null;
+  }
+
+  const weekdayMatch = WEEKDAY_CLOCK.exec(text);
+  if (weekdayMatch) {
+    const weekday = WEEKDAYS[weekdayMatch[1].toLowerCase()];
+    const time = parseClockTime(weekdayMatch[2], weekdayMatch[3], weekdayMatch[4], weekdayMatch[5], weekdayMatch[6]);
+    if (weekday === undefined || !time) return null;
+    const zone = statedZone(text, (weekdayMatch.index ?? 0) + weekdayMatch[0].length);
+    const today = todayParts(zone, now);
+    let delta = (weekday - today.weekday + 7) % 7;
+    let candidate = wallTime(zone, today.year, today.month, today.day + delta, time.hour, time.minute);
+    if (delta === 0 && candidate.getTime() <= now.getTime()) {
+      delta = 7;
+      candidate = wallTime(zone, today.year, today.month, today.day + delta, time.hour, time.minute);
+    }
+    return candidate;
+  }
+  return null;
+}
+
 /**
  * `resets at 15:30`, `resets 3pm`, `resets 3pm (Asia/Tokyo)`. A named zone is honoured; without
  * one the daemon's local time applies, as before.
@@ -262,7 +418,7 @@ function clock(text: string, now: Date): Date | null {
 
 /** The instant a notice states, or null when it states none this parser understands. */
 export function parseResetAt(text: string, now: Date = new Date()): Date | null {
-  for (const parse of [absolute, relative, clock]) {
+  for (const parse of [absolute, relative, calendarClock, clock]) {
     const parsed = positive(parse(text, now), now);
     if (!parsed) continue;
     // A reset months or years away would park the account forever; try the other formats so a

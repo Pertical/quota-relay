@@ -623,3 +623,103 @@ test("dismissing an in-flight handoff does not leave a durable marker with no re
   assert.deepEqual(await readJobs(path), []);
   assert.deepEqual(metadata, []);
 });
+
+test("an archived replacement unlocks the original session for future stops", async () => {
+  const path = join(dir, "archived-replacement-unlocks.json");
+  const created: string[] = [];
+  const metadata: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
+  let archivedAt: string | null = null;
+  const api: EngineApi = {
+    agents: {
+      ref: (agentId) => ({
+        refresh: async () =>
+          agentId === "agent-old"
+            ? { agent: { status: "idle", lastUserMessageAt: null, archivedAt } }
+            : { agent: { status: "idle", lastUserMessageAt: null } },
+        send: async () => {},
+        setMetadata: async (patch) => {
+          metadata.push({ agentId, patch });
+        },
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Keep going" })] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts) => {
+            created.push(opts.config.provider);
+            return { id: "agent-new" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+  const event: TurnEvent = {
+    agent: {
+      id: "agent-1",
+      provider: "claude",
+      title: "Task",
+      workspaceId: "wks",
+      metadata: { [HANDED_OFF_KEY]: "agent-old" },
+    },
+    turnId: "turn-after",
+    outcome: LIMIT,
+  };
+
+  // Still active: source stays blocked.
+  await engine.onTurnAfter(api, event);
+  assert.equal(created.length, 0);
+  assert.deepEqual(metadata, []);
+
+  // Once the replacement is explicitly archived, the marker clears and the stop is relayed.
+  archivedAt = new Date().toISOString();
+  await engine.onTurnAfter(api, event);
+  assert.deepEqual(created, ["codex"]);
+  assert.deepEqual(metadata[0], { agentId: "agent-1", patch: { [HANDED_OFF_KEY]: null } });
+  assert.deepEqual(metadata[1], { agentId: "agent-1", patch: { [HANDED_OFF_KEY]: "agent-new" } });
+});
+
+test("handoff falls through to the next eligible target when creating the first fails", async () => {
+  const path = join(dir, "handoff-fallthrough.json");
+  const attempts: Array<{ provider: string; idempotencyKey?: string }> = [];
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Keep going" })] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts) => {
+            attempts.push({ provider: opts.config.provider, idempotencyKey: opts.idempotencyKey });
+            if (opts.config.provider === "codex/gpt-5") throw new Error("provider failed");
+            return { id: "agent-backup" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(
+    async () => ({ ...settings, fallbackChain: "codex/gpt-5, copilot/auto" }),
+    { jobs: path, accounts: `${path}.a`, history: `${path}.h` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-ft",
+    outcome: LIMIT,
+  });
+
+  assert.deepEqual(attempts, [
+    { provider: "codex/gpt-5", idempotencyKey: "quota-relay:agent-1:turn-ft" },
+    { provider: "copilot/auto", idempotencyKey: "quota-relay:agent-1:turn-ft:copilot/auto" },
+  ]);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "handoff");
+  assert.equal(stored.handoffAgentId, "agent-backup");
+  assert.equal(stored.handoffTarget, "copilot/auto");
+});

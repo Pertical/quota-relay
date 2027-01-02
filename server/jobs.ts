@@ -19,6 +19,8 @@ export const JobSchema = z.object({
   kind: z.enum(["resume", "handoff", "confirm"]).default("resume"),
   /** The replacement agent, for a handoff. */
   handoffAgentId: z.string().nullable().default(null),
+  /** The target provider/model (and optional thinking level) a handoff moved to. */
+  handoffTarget: z.string().nullable().optional(),
   /** When to send the continue, or when the handoff happened. */
   dueAt: z.string(),
   /** The agent's `lastUserMessageAt` when scheduled; a later user message cancels it. */

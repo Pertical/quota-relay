@@ -24,6 +24,7 @@ const view = (job: WaitingJob) => ({
   projectName: job.projectName,
   kind: job.kind,
   handoffAgentId: job.handoffAgentId,
+  handoffTarget: job.handoffTarget ?? null,
   dueAt: job.dueAt,
   attempts: job.attempts,
   status: job.status,

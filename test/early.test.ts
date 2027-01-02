@@ -216,4 +216,159 @@ test("which models share quota", () => {
   assert.equal(sharesQuota("codex", "gpt-6", "gpt-6-spark"), false);
   assert.equal(separateQuota("antigravity", "gemini-4-neon", "claude-opus-5-5"), true);
   assert.equal(separateQuota("antigravity", "gemini-4-neon", null), false);
+  assert.equal(sharesQuota("claude", null, null), false);
+  assert.equal(sharesQuota("codex", undefined, undefined), false);
+});
+
+test("a stale usage report whose old resetsAt passes does not trigger an early reset", async () => {
+  const store = stores("stale-elapsed");
+  const expiredReport = {
+    fetchedAt: ago(20 * HOUR),
+    providers: [
+      {
+        providerId: "antigravity",
+        status: "available",
+        windows: [
+          { id: "gemini-5h", label: "Gemini · 5h", remainingPct: 0, resetsAt: ago(60_000) },
+          { id: "gemini-weekly", label: "Gemini · Weekly", remainingPct: 40, resetsAt: ahead(70 * HOUR) },
+        ],
+      },
+    ],
+  };
+  await writeJobs([waiting({ provider: "antigravity", model: "gemini-4-neon", seenSpent: true })], store.jobs);
+  await writeAccounts(
+    {
+      antigravity: {
+        resetAt: ahead(70 * HOUR),
+        scope: "weekly",
+        updatedAt: ago(2 * HOUR),
+        model: "gemini-4-neon",
+        seenSpent: true,
+      },
+    },
+    store.accounts,
+  );
+
+  await tick(store, { usage: expiredReport, sent: [] });
+  assert.equal(isSoon((await readJobs(store.jobs))[0]), false);
+  assert.ok((await readAccounts(store.accounts)).antigravity);
+
+  // Once a report actually shows quota left, it wakes up and clears the cooldown.
+  await tick(store, { usage: antigravity(100), sent: [] });
+  assert.ok(isSoon((await readJobs(store.jobs))[0]));
+  assert.deepEqual(await readAccounts(store.accounts), {});
+});
+
+test("vendor-prefixed providers match their usage report for early resets and cooldown reconciliation", async () => {
+  const store = stores("vendor-prefix");
+  await writeJobs([waiting({ provider: "deepseek-harness-native", model: "deepseek-account/deepseek-flash" })], store.jobs);
+  await writeAccounts(
+    {
+      "deepseek-harness-native": {
+        resetAt: ahead(48 * HOUR),
+        scope: "weekly",
+        updatedAt: ago(2 * HOUR),
+        model: "deepseek-account/deepseek-flash",
+      },
+    },
+    store.accounts,
+  );
+  const deepseekReport = (left: number) => ({
+    fetchedAt: ago(20 * HOUR),
+    providers: [{ providerId: "deepseek", status: "available", windows: [{ id: "budget", label: "Balance", remainingPct: left }] }],
+  });
+  const makeApi = (left: number): EngineApi => ({
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    providers: {
+      listUsage: async () => deepseekReport(left),
+      snapshot: async () => ({ entries: [{ provider: "deepseek-harness-native", status: "ready", enabled: true }] }),
+    },
+  });
+
+  await createEngine(async () => settings, store).tick(makeApi(0));
+  assert.equal((await readJobs(store.jobs))[0].seenSpent, true);
+  assert.equal((await readAccounts(store.accounts))["deepseek-harness-native"].seenSpent, true);
+
+  await createEngine(async () => settings, store).tick(makeApi(80));
+  assert.ok(isSoon((await readJobs(store.jobs))[0]));
+  assert.deepEqual(await readAccounts(store.accounts), {});
+});
+
+test("a Sonnet turn does not clear a Claude model-scoped Opus cooldown", async () => {
+  const store = stores("claude-opus-scope");
+  await writeAccounts(
+    { claude: { resetAt: ahead(2 * HOUR), scope: "model", updatedAt: ago(2 * HOUR), model: "claude-opus-5-6" } },
+    store.accounts,
+  );
+  const [event, entries] = finished("claude", ago(HOUR));
+  await createEngine(async () => settings, store).onTurnAfter(
+    apiFor({ models: { other: "claude-sonnet-5-5" }, entries, sent: [] }),
+    event,
+  );
+  assert.ok((await readAccounts(store.accounts)).claude);
+});
+
+test("clearAccount and surprise resets advance waiting resumes and automatic handoff returns", async () => {
+  const clearStore = stores("clear-advances");
+  const later = ahead(24 * HOUR);
+  await writeAccounts(
+    { claude: { resetAt: later, scope: "weekly", updatedAt: ago(HOUR), model: "claude-opus-5-6" } },
+    clearStore.accounts,
+  );
+  await writeJobs(
+    [
+      waiting({ agentId: "limit-wait", provider: "claude", dueAt: later }),
+      waiting({ agentId: "conn-wait", provider: "claude", cause: "connection", dueAt: later }),
+      waiting({
+        agentId: "handoff-wait",
+        provider: "claude",
+        kind: "handoff",
+        handoffAgentId: "rep-1",
+        status: "sent",
+        sentAt: ago(HOUR),
+        dueAt: ago(HOUR),
+        returnRetryAt: later,
+      }),
+    ],
+    clearStore.jobs,
+  );
+
+  const engine = createEngine(async () => settings, clearStore);
+  assert.equal(await engine.clearAccount("claude"), true);
+  const afterClear = await readJobs(clearStore.jobs);
+  assert.ok(isSoon(afterClear.find((job) => job.agentId === "limit-wait")!));
+  assert.equal(afterClear.find((job) => job.agentId === "limit-wait")!.early, true);
+  assert.equal(afterClear.find((job) => job.agentId === "conn-wait")!.dueAt, later, "connection retry stays put");
+  assert.ok(Date.parse(afterClear.find((job) => job.agentId === "handoff-wait")!.returnRetryAt!) <= Date.now() + 5_000);
+
+  const resetStore = stores("usage-unlocks-return");
+  await writeAccounts(
+    { codex: { resetAt: later, scope: "weekly", updatedAt: ago(HOUR), model: "gpt-6", seenSpent: true } },
+    resetStore.accounts,
+  );
+  await writeJobs(
+    [
+      waiting({
+        agentId: "handoff-codex",
+        provider: "codex",
+        kind: "handoff",
+        handoffAgentId: "rep-2",
+        status: "sent",
+        sentAt: ago(HOUR),
+        dueAt: ago(HOUR),
+        returnRetryAt: later,
+      }),
+    ],
+    resetStore.jobs,
+  );
+  await tick(resetStore, { usage: codex(100), sent: [] });
+  assert.deepEqual(await readAccounts(resetStore.accounts), {});
+  const [unlocked] = await readJobs(resetStore.jobs);
+  assert.ok(Date.parse(unlocked.returnRetryAt!) <= Date.now() + 5_000);
 });

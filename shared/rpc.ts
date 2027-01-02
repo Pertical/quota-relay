@@ -10,6 +10,7 @@ export const JobViewSchema = z.object({
   projectName: z.string().nullable(),
   kind: z.enum(["resume", "handoff", "confirm"]),
   handoffAgentId: z.string().nullable(),
+  handoffTarget: z.string().nullable().optional(),
   dueAt: z.string(),
   attempts: z.number().int().nonnegative(),
   status: z.enum(["pending", "sent"]),

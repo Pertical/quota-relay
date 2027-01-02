@@ -166,3 +166,47 @@ test("synthetic provider limit matching is strict and scoped to antigravity", ()
   assert.equal(isSyntheticProviderLimit("antigravity", `Note: ${exact}`), false);
   assert.equal(isSyntheticProviderLimit("antigravity", `${exact}\nHere is the next step.`), false);
 });
+
+test("date- and weekday-qualified resets parse with rollover and validation", () => {
+  const janNow = new Date("2027-01-02T00:00:00.000Z"); // Saturday
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Jan 6, 10am (Asia/Shanghai)", janNow)?.toISOString(),
+    "2027-01-06T02:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Jan 6 at 10:30pm (UTC)", janNow)?.toISOString(),
+    "2027-01-06T22:30:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets 6 Jan at 14:00 (UTC)", janNow)?.toISOString(),
+    "2027-01-06T14:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Tue, Jan 5 at 10am (UTC)", janNow)?.toISOString(),
+    "2027-01-05T10:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Jan 4, 10am (UTC)", new Date("2026-12-31T10:00:00.000Z"))?.toISOString(),
+    "2027-01-04T10:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Mon 10am (UTC)", janNow)?.toISOString(),
+    "2027-01-04T10:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Friday at 14:00 (UTC)", janNow)?.toISOString(),
+    "2027-01-08T14:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Sat 00:00 (UTC)", janNow)?.toISOString(),
+    "2027-01-09T00:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Feb 30, 10am (UTC)", new Date("2027-02-26T00:00:00.000Z")),
+    null,
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Jan 6, 2099, 10am (UTC)", janNow),
+    null,
+  );
+});

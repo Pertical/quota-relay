@@ -17,6 +17,23 @@
   falling back to the workspace name only when an agent is untitled.
 - **Automatic handoffs toggle on the Quota Relay screen.** Turn account switching on or off right
   below **Automatic resumes** without opening plugin settings.
+- **Date- and weekday-qualified resets parse properly.** Weekly limits such as `resets Jan 6, 10am`
+  or `resets Mon 10am` are now read instead of falling back to 15 minutes.
+- **Stale usage reports no longer trigger false early resets.** An expired `resetsAt` in an
+  unrefreshed report is not treated as quota left when checking for surprise resets.
+- **Clearing an account and surprise resets move waiting work forward.** Both **Clear** and early
+  resets now advance waiting resumes and automatic handoff returns; vendor-prefixed providers such
+  as `deepseek-harness-native` also match their usage reports for reconciliation and early resets.
+- **Model-scoped cooldowns and unknown models are handled accurately.** Completing a Sonnet turn no
+  longer clears a Claude Opus-only cooldown, and two unknown models no longer count as sharing quota.
+- **Archived replacements unlock their original session.** Once a replacement is archived, the
+  source agent's handoff marker is cleared so it can be relayed again on a future limit.
+- **Handoffs fall through on creation failure.** If starting a replacement on the first eligible
+  account fails, Quota Relay tries the next eligible account in the chain, and resolves candidates
+  in parallel with a bounded timeline scan.
+- **More informative Quota Relay screen.** Handed-off cards show the account/model that took over
+  and the expected return or reset time, with **Open** actions on Scheduled, Handed off, and
+  Last 24 hours rows.
 
 ## 0.5.2
 

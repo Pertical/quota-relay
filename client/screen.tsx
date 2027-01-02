@@ -120,6 +120,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
 
   const jobs = data.data?.jobs ?? [];
   const accounts = (data.data?.accounts ?? []).filter((account) => account.cooling);
+  const coolingByProvider = new Map(accounts.map((account) => [account.provider, account]));
   const history = data.data?.history ?? [];
   // A refused resume returns its reason; a transport failure throws.
   const sendError = sendNow.data?.error ?? (sendNow.error ? "Could not reach the daemon" : null);
@@ -251,6 +252,16 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
                   >
                     <Text style={styles.primaryText}>{job.kind === "confirm" ? "Confirm" : "Resume now"}</Text>
                   </Pressable>
+                  {navigation?.openAgent ? (
+                    <Pressable
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open ${sessionName(job)}`}
+                      style={styles.button}
+                      onPress={() => navigation.openAgent?.({ agentId: job.agentId })}
+                    >
+                      <Text style={styles.buttonText}>Open</Text>
+                    </Pressable>
+                  ) : null}
                   <Pressable
                     accessibilityRole="button"
                     accessibilityLabel={`Cancel the resume for ${sessionName(job)}`}
@@ -283,9 +294,22 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
                   ? job.handoffAgentId || Date.parse(job.dueAt) > Date.now() - 120_000
                     ? `${job.provider} ran out · starting a new agent`
                     : `${job.provider} ran out · the handoff was interrupted; check for a new agent before dismissing`
-                  : job.returnStoppedAt
-                    ? `${job.provider} ran out · a new agent continues the task · automatic return stopped, use Return`
-                    : `${job.provider} ran out · a new agent continues the task`}
+                  : (() => {
+                      const target = job.handoffTarget
+                        ? `continued on ${job.handoffTarget}`
+                        : "a new agent continues the task";
+                      if (job.returnStoppedAt) {
+                        return `${job.provider} ran out · ${target} · automatic return stopped, use Return`;
+                      }
+                      const cooling = coolingByProvider.get(job.provider);
+                      const timing =
+                        values?.reclaimAfterReset && job.returnRetryAt && Date.parse(job.returnRetryAt) > Date.now()
+                          ? ` · returns at ${when(job.returnRetryAt)}`
+                          : cooling
+                            ? ` · free at ${when(cooling.resetAt)}`
+                            : "";
+                      return `${job.provider} ran out · ${target}${timing}`;
+                    })()}
             </Text>
             <View style={styles.actions}>
               {!job.handoffAgentId || job.reviewedAt || (job.returnedAt && !job.returnRetryAt) ? null : (
@@ -301,11 +325,21 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
               {navigation?.openAgent && job.handoffAgentId ? (
                 <Pressable
                   accessibilityRole="button"
-                  accessibilityLabel={`Open the agent continuing ${sessionName(job)}`}
+                  accessibilityLabel={`Open the replacement agent continuing ${sessionName(job)}`}
                   style={styles.button}
                   onPress={() => navigation.openAgent?.({ agentId: job.handoffAgentId as string })}
                 >
-                  <Text style={styles.buttonText}>Open</Text>
+                  <Text style={styles.buttonText}>Open new</Text>
+                </Pressable>
+              ) : null}
+              {navigation?.openAgent ? (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={`Open the original session ${sessionName(job)}`}
+                  style={styles.button}
+                  onPress={() => navigation.openAgent?.({ agentId: job.agentId })}
+                >
+                  <Text style={styles.buttonText}>Original</Text>
                 </Pressable>
               ) : null}
               <Pressable
@@ -323,18 +357,35 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
       {history.length > 0 ? (
         <>
           <Text style={styles.section}>Last 24 hours</Text>
-          {history.slice(0, 8).map((entry) => (
-            <View key={`${entry.agentId}-${entry.at}`} style={styles.row}>
-              <View style={{ gap: 2, flexShrink: 1 }}>
-                <Text style={styles.name}>{entry.title ?? entry.agentId.slice(0, 8)}</Text>
-                <Text style={styles.detail}>
-                  {OUTCOME_LABELS[entry.outcome]}
-                  {entry.detail ? ` · ${entry.detail}` : ""}
-                </Text>
+          {history.slice(0, 8).map((entry) => {
+            const content = (
+              <>
+                <View style={{ gap: 2, flexShrink: 1 }}>
+                  <Text style={styles.name}>{entry.title ?? entry.agentId.slice(0, 8)}</Text>
+                  <Text style={styles.detail}>
+                    {OUTCOME_LABELS[entry.outcome]}
+                    {entry.detail ? ` · ${entry.detail}` : ""}
+                  </Text>
+                </View>
+                <Text style={styles.detail}>{when(entry.at)}</Text>
+              </>
+            );
+            return navigation?.openAgent ? (
+              <Pressable
+                key={`${entry.agentId}-${entry.at}`}
+                accessibilityRole="button"
+                accessibilityLabel={`Open ${entry.title ?? entry.agentId.slice(0, 8)}`}
+                style={styles.row}
+                onPress={() => navigation.openAgent?.({ agentId: entry.agentId })}
+              >
+                {content}
+              </Pressable>
+            ) : (
+              <View key={`${entry.agentId}-${entry.at}`} style={styles.row}>
+                {content}
               </View>
-              <Text style={styles.detail}>{when(entry.at)}</Text>
-            </View>
-          ))}
+            );
+          })}
         </>
       ) : null}
 
