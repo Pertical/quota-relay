@@ -1,6 +1,6 @@
 {
   "name": "quota-relay",
-  "version": "0.5.2",
+  "version": "0.6.0",
   "description": "Continues Claude, Codex, Antigravity and other agents after a usage limit resets, or moves the task to another account with quota left.",
   "license": "MIT",
   "repository": {
