@@ -37,14 +37,15 @@ interface Draft {
   note?: string;
 }
 
-/** Text from a closed screen whose close-time flush may have lost a save conflict. */
-const leftoverDraft: Draft = {};
+/** Text from a closed screen whose close-time flush failed, kept per host for the next open. */
+const leftoverDrafts = new Map<string, Draft>();
 
 /** Which account row the picker is editing, and which provider step it is on. */
 type Chooser = { index: number | null };
 
-export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
+export function RelaySettingsScreen({ theme, host }: PluginSurfaceProps) {
   const { t, locale } = useRelayI18n();
+  const hostId = host.id;
   const rtl = /^ar(?:[-_]|$)/i.test(locale);
   const writingDirection = rtl ? ("rtl" as const) : ("ltr" as const);
   const settings = useSettings(relaySettings);
@@ -54,12 +55,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   const chain = useRef<SettingsInputHandle>(null);
   const note = useRef<SettingsInputHandle>(null);
   const [chooser, setChooser] = useState<Chooser | null>(null);
-  const [draft, setDraft] = useState<Draft>(() => {
-    const restored = { ...leftoverDraft };
-    delete leftoverDraft.chain;
-    delete leftoverDraft.note;
-    return restored;
-  });
+  const [draft, setDraft] = useState<Draft>({});
   const { pending, change, flush } = useAutosave<Settings>(settings, (ok, changed) => {
     if (!ok) toast.show(t("settings.saveFailed"), { variant: "error" });
     // A switch shows its own state; the list and the text fields need to say they were saved.
@@ -158,21 +154,47 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   }, [draft]);
   useEffect(
     () => () => {
-      const { patch } = unsaved.current.draftPatch(unsaved.current.draft);
-      for (const key of ["chain", "note"] as const) {
-        const value = unsaved.current.draft[key];
-        if (value === undefined) delete leftoverDraft[key];
-        else leftoverDraft[key] = value;
-      }
-      if (Object.keys(patch).length > 0) unsaved.current.flush(patch);
+      const currentDraft = unsaved.current.draft;
+      const { patch } = unsaved.current.draftPatch(currentDraft);
+      if (Object.keys(patch).length === 0) return;
+      void unsaved.current.flush(patch).then((ok) => {
+        if (ok) return;
+        leftoverDrafts.set(hostId, {
+          ...(currentDraft.chain !== undefined ? { chain: currentDraft.chain } : {}),
+          ...(currentDraft.note !== undefined ? { note: currentDraft.note } : {}),
+        });
+      });
     },
-    [],
+    [hostId],
   );
 
   // Show a value saved elsewhere, but never replace text that is being typed.
   const shown = settings.status === "ready" ? { ...settings.values, ...pending } : null;
   const shownChain = shown?.fallbackChain ?? "";
   const shownNote = shown?.handoffNote ?? "";
+  const readySettings = settings.status === "ready" ? settings : null;
+  const savedChainValue = readySettings?.values.fallbackChain;
+  const savedNoteValue = readySettings?.values.handoffNote;
+  const savedRevision = readySettings?.revision;
+  useEffect(() => {
+    if (!readySettings) return;
+    const leftover = leftoverDrafts.get(hostId);
+    if (!leftover) return;
+    leftoverDrafts.delete(hostId);
+    const restored: Draft = {};
+    if (leftover.chain !== undefined && leftover.chain.trim() !== readySettings.values.fallbackChain) {
+      restored.chain = leftover.chain;
+    }
+    if (leftover.note !== undefined && leftover.note.trim() !== (readySettings.values.handoffNote ?? "")) {
+      restored.note = leftover.note;
+    }
+    if (Object.keys(restored).length === 0) return;
+    setDraft((current) => ({
+      ...(restored.chain !== undefined && current.chain === undefined ? { chain: restored.chain } : {}),
+      ...(restored.note !== undefined && current.note === undefined ? { note: restored.note } : {}),
+      ...current,
+    }));
+  }, [savedRevision, hostId, savedChainValue, savedNoteValue]);
   useEffect(() => {
     if (draft.chain === undefined && chain.current && chain.current.getText().trim() !== shownChain) chain.current.replaceText(shownChain);
     if (draft.note === undefined && note.current && note.current.getText().trim() !== shownNote) note.current.replaceText(shownNote);
@@ -400,13 +422,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     const level = chooserRow?.thinking;
     if (level && modelFor(row)?.thinking.some((entry) => entry.id === level)) row.thinking = level;
     const mode = chooserRow?.mode;
-    if (
-      mode &&
-      (provider === chooserRow?.provider ||
-        byProvider.get(provider)?.modes.some((entry) => entry.id === mode))
-    ) {
-      row.mode = mode;
-    }
+    if (mode && provider === chooserRow?.provider) row.mode = mode;
     saveRows(chooser.index === null ? [...rows, row] : rows.map((entry, index) => (index === chooser.index ? row : entry)));
     setChooser(null);
   };

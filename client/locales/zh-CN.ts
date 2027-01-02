@@ -7,7 +7,6 @@ export const zhCN = {
     title: "Quota Relay 状态",
     confirm: "待确认上限",
     confirmCount_other: "{{count}} 个待确认",
-    resumesSoon: "<1分钟后继续",
     resumesDue: "等待继续",
     resumesIn: "{{countdown}}继续",
     resumesCount_other: "{{count}} 个等待中",

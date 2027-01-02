@@ -1176,3 +1176,55 @@ test("an archived replacement removes its handoff row and unlocks the source eve
   assert.deepEqual(await readJobs(path), []);
   assert.ok(metadata.some((row) => row.agentId === "agent-a" && row.patch[HANDED_OFF_KEY] === null));
 });
+
+test("a new limit on the original is handled after its review completed, even while archiving is deferred", async () => {
+  const path = join(dir, "reviewed-then-new-limit.json");
+  await writeJobs(
+    [
+      handoffJob({
+        returnedAt: new Date(Date.now() - 600_000).toISOString(),
+        reviewedAt: new Date(Date.now() - 120_000).toISOString(),
+      }),
+    ],
+    path,
+  );
+  const { api, archived } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "running" },
+  });
+  const engine = engineAt(path, settings({ autoSwitch: false, fallbackChain: "" }));
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-a", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-new-limit",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  assert.equal(archived.length, 0);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+  assert.equal(stored.agentId, "agent-a");
+});
+
+test("a stale pending handoff claim from a crash is reaped by the tick", async () => {
+  const path = join(dir, "stale-claim.json");
+  await writeJobs(
+    [
+      handoffJob({
+        handoffAgentId: null,
+        status: "pending",
+        dueAt: new Date(Date.now() - 10 * 60_000).toISOString(),
+        sentAt: null,
+      }),
+    ],
+    path,
+  );
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+  });
+
+  await engineAt(path, settings({ reclaimAfterReset: false })).tick(api);
+
+  assert.deepEqual(await readJobs(path), []);
+  assert.equal(sent.length, 0);
+});

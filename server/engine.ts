@@ -161,6 +161,8 @@ const RETURN_REPLACEMENT_GONE = "The replacement is gone";
 const MODEL_LOOKUP_MS = 5_000;
 /** How long creating a replacement agent may hold the handoff before it is abandoned. */
 const CREATE_TIMEOUT_MS = 10_000;
+/** How long a pending claim with no replacement id may sit before a restart reaps it. */
+const CLAIM_TTL_MS = 2 * 60_000;
 /**
  * How long a handoff waits for usage reports. Paseo answers only once its slowest source has, so the
  * usual five seconds could leave every account unknown. The whole turn hook gets 30 seconds, which
@@ -442,7 +444,6 @@ export function createEngine(
         job.kind !== "handoff" ||
         job.status !== "sent" ||
         !freed.has(job.provider) ||
-        job.returnedAt !== null ||
         job.returnStoppedAt ||
         !job.returnRetryAt
       ) {
@@ -601,6 +602,19 @@ export function createEngine(
     const current = await jobs();
     const row = current.find((entry) => entry.agentId === agent.id && entry.kind === "handoff");
     if (row) {
+      if (row.reviewedAt) {
+        // The original already reviewed the replacement; it owns the task again even if archiving
+        // the idle replacement is still retrying. Try once to finish the archive, then let stops
+        // on the original proceed instead of parking it forever.
+        await reclaim(api, row);
+        await api.agents.ref(agent.id).setMetadata?.({ [HANDED_OFF_KEY]: null }).catch(() => undefined);
+        marked.delete(agent.id);
+        return false;
+      }
+      if (stalePendingClaim(row, new Date())) {
+        await dropRows(agent.id, (entry) => entry.kind === "handoff" && entry.status === "pending" && entry.handoffAgentId === null);
+        return false;
+      }
       if (await replacementChainDead(api, row, current)) {
         await releaseDeadHandoff(api, row);
         return false;
@@ -1030,6 +1044,12 @@ export function createEngine(
           "agents.create",
         );
       } catch (error) {
+        if ((error as { code?: unknown })?.code === "TIMEOUT") {
+          // The host may still finish creating this agent. Trying another target would start a
+          // second replacement for one stop, so leave the handoff ambiguous for the user to check.
+          console.error(`[quota-relay] handoff to ${targetSelector(target)} timed out; leaving it ambiguous`);
+          return { kind: "ambiguous", target };
+        }
         console.error(`[quota-relay] could not hand off to ${targetSelector(target)}`, codeOf(error));
         continue;
       }
@@ -1189,6 +1209,14 @@ export function createEngine(
       if (agent && !agent.archivedAt) return false;
     }
     return true;
+  }
+
+  /** True for an old pending intent whose in-process create is no longer running. */
+  function stalePendingClaim(job: Job, now: Date): boolean {
+    if (job.kind !== "handoff" || job.status !== "pending" || job.handoffAgentId !== null) return false;
+    if (moving.has(job.agentId)) return false;
+    const claimedAt = Date.parse(job.dueAt);
+    return Number.isFinite(claimedAt) && now.getTime() - claimedAt > CLAIM_TTL_MS;
   }
 
   /** Drops a handoff whose replacements are all archived and clears the source's durable marker. */
@@ -1729,7 +1757,7 @@ export function createEngine(
       // agent is created must not leave the source free to start a second one.
       const claim = await serialize(async (): Promise<"claimed" | "already-moving" | "cancelled"> => {
         const current = await jobs();
-        if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff")) {
+        if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff" && !entry.reviewedAt)) {
           return "already-moving";
         }
         if (
@@ -2052,7 +2080,7 @@ export function createEngine(
       // A handoff recorded while this event was reading must not be replaced by a resume row: the
       // source would then become resumable beside the replacement, and its next limit would hand
       // the same task off a second time.
-      if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff")) return;
+      if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff" && !entry.reviewedAt)) return;
       const prior = current.find((job) => job.agentId === event.agent.id);
       // A limit already waiting for its reset outranks a dropped connection: replacing it would
       // send into the limit within minutes.
@@ -2157,6 +2185,11 @@ export function createEngine(
 
       // An archived replacement unlocks its source even when automatic returns are off.
       for (const job of await jobs()) {
+        if (stalePendingClaim(job, now)) {
+          await dropRows(job.agentId, (entry) => entry.kind === "handoff" && entry.status === "pending" && entry.handoffAgentId === null);
+          console.error(`[quota-relay] dropped a stale handoff claim for ${job.agentId}`);
+          continue;
+        }
         if (job.kind !== "handoff" || job.handoffAgentId === null) continue;
         const list = await jobs();
         const live = list.find((entry) => entry.agentId === job.agentId && entry.kind === "handoff");
@@ -2486,7 +2519,15 @@ export function createEngine(
     // the next limit would hand the same task off again. Drop any stale resume row, keep the record.
     const handoffRow = current.find((entry) => entry.agentId === agentId && entry.kind === "handoff");
     if (handoffRow) {
-      if (await replacementChainDead(api, handoffRow, current)) {
+      if (handoffRow.reviewedAt) {
+        await reclaim(api, handoffRow);
+        await api.agents.ref(agentId).setMetadata?.({ [HANDED_OFF_KEY]: null }).catch(() => undefined);
+        marked.delete(agentId);
+        current = await jobs();
+      } else if (stalePendingClaim(handoffRow, new Date())) {
+        await dropRows(agentId, (entry) => entry.kind === "handoff" && entry.status === "pending" && entry.handoffAgentId === null);
+        current = await jobs();
+      } else if (await replacementChainDead(api, handoffRow, current)) {
         await releaseDeadHandoff(api, handoffRow);
         current = await jobs();
       } else {
@@ -2636,7 +2677,14 @@ export function createEngine(
     // A handoff may have been recorded, or still be creating its replacement, while this agent
     // was being refreshed. Never send the continue prompt into that window.
     if (moving.has(agentId)) return { ok: false, error: "This session was handed off to another agent" };
-    if ((await jobs()).some((entry) => entry.agentId === agentId && entry.kind === "handoff")) {
+    const activeHandoff = (await jobs()).find(
+      (entry) =>
+        entry.agentId === agentId &&
+        entry.kind === "handoff" &&
+        !entry.reviewedAt &&
+        !stalePendingClaim(entry, new Date()),
+    );
+    if (activeHandoff) {
       await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
       return { ok: false, error: "This session was handed off to another agent" };
     }

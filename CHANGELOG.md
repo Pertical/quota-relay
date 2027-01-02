@@ -22,6 +22,12 @@
   work even when the sidebar row is hidden and badges poll as a fallback; overdue badges say
   "Resumes due"; list failures show an error; French and Brazilian Portuguese switch buttons are
   translated; and every locale points to Settings → Plugins → Quota Relay.
+- **Second review hardening.** A replacement create that times out is left ambiguous instead of
+  starting a second agent on another account; a retry-hint clock never outranks an explicit reset;
+  Clear and early resets also advance a failed review's retry; a completed review no longer blocks
+  the original's next limit while archiving is deferred; stale pending handoff claims from a crash
+  are reaped after two minutes; settings drafts are kept only after an actual save failure and per
+  host; and switching an account to another provider drops its old mode.
 - **Catches surprise resets.** When quota comes back before the stated reset, such as a holiday reset
   or a reset card, a waiting agent continues then instead of waiting out the original time. It is
   noticed when Paseo's usage data goes from used up to quota left, or when another agent finishes a

@@ -425,6 +425,35 @@ test("a stale provider-stamped room report does not clear a spent cooldown or wa
   assert.equal(isSoon((await readJobs(store.jobs))[0]), true, "a fresh report wakes the agent");
 });
 
+test("clearing an account advances a failed review's retry too", async () => {
+  const store = stores("clear-advances-failed-review");
+  const later = ahead(24 * HOUR);
+  await writeAccounts(
+    { claude: { resetAt: later, scope: "weekly", updatedAt: ago(HOUR), model: "claude-opus-5-6" } },
+    store.accounts,
+  );
+  await writeJobs(
+    [
+      waiting({
+        agentId: "review-wait",
+        provider: "claude",
+        kind: "handoff",
+        handoffAgentId: "rep-review",
+        status: "sent",
+        sentAt: ago(HOUR),
+        dueAt: ago(HOUR),
+        returnedAt: ago(30 * 60_000),
+        returnRetryAt: later,
+      }),
+    ],
+    store.jobs,
+  );
+  const engine = createEngine(async () => settings, store);
+  assert.equal(await engine.clearAccount("claude"), true);
+  const [unlocked] = await readJobs(store.jobs);
+  assert.ok(Date.parse(unlocked.returnRetryAt!) <= Date.now() + 5_000);
+});
+
 test("a Sonnet turn does not clear an Opus cooldown even when its scope is weekly", async () => {
   const store = stores("claude-opus-weekly-scope");
   await writeAccounts(

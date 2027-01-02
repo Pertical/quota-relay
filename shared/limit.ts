@@ -178,7 +178,7 @@ function positive(date: Date | null, now: Date): Date | null {
 }
 
 /** `2 hours 10 minutes`, `3 days`, `90 minutes`, `45s`, `49h49m16s`. */
-function relative(text: string, now: Date): Date | null {
+function relativeMatches(pattern: RegExp, text: string, now: Date): Date | null {
   const parseMatch = (raw: string): Date | null => {
     let ms = 0;
     for (const part of raw.matchAll(RELATIVE_PART)) {
@@ -188,15 +188,19 @@ function relative(text: string, now: Date): Date | null {
     if (ms <= 0 || ms > MAX_RESET_HORIZON_MS) return null;
     return positive(new Date(now.getTime() + ms), now);
   };
-  for (const match of text.matchAll(RESET_RELATIVE_RESET)) {
-    const parsed = parseMatch(match[1]);
-    if (parsed) return parsed;
-  }
-  for (const match of text.matchAll(RELATIVE_RESET)) {
+  for (const match of text.matchAll(pattern)) {
     const parsed = parseMatch(match[1]);
     if (parsed) return parsed;
   }
   return null;
+}
+
+function explicitRelative(text: string, now: Date): Date | null {
+  return relativeMatches(RESET_RELATIVE_RESET, text, now);
+}
+
+function relative(text: string, now: Date): Date | null {
+  return relativeMatches(RESET_RELATIVE_RESET, text, now) ?? relativeMatches(RELATIVE_RESET, text, now);
 }
 
 /** `2026-11-25T02:32:00Z`, `1776902400` (seconds or milliseconds). */
@@ -310,21 +314,39 @@ const WEEKDAYS: Record<string, number> = {
   sat: 6, saturday: 6,
 };
 
-const RESET_PREFIX = "(?:resets?|renews?|available again|try again)(?:\\s+(?:at|on|after))?\\s+";
+const EXPLICIT_RESET_PREFIX = "(?:resets?|renews?|available again)(?:\\s+(?:at|on|after))?\\s+";
+const ANY_RESET_PREFIX = "(?:resets?|renews?|available again|try again|retry)(?:\\s+(?:at|on|after))?\\s+";
 const MONTH_PAT = "(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)";
 const WEEKDAY_PAT = "(?:sun(?:day)?|mon(?:day)?|tues?(?:day)?|wed(?:nesday)?|thurs?(?:day)?|fri(?:day)?|sat(?:urday)?)";
 const DATE_TIME_SEP = "(?:\\s*,\\s*|\\s+)(?:at\\s+)?";
 const CLOCK_TAIL = "(?:(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)\\b|(\\d{1,2}):(\\d{2})\\b)";
 
-const MONTH_DAY_CLOCK = new RegExp(
-  `${RESET_PREFIX}(?:${WEEKDAY_PAT},?\\s+)?(${MONTH_PAT})\\s+(\\d{1,2})(?:,\\s*(\\d{4}))?${DATE_TIME_SEP}${CLOCK_TAIL}`,
-  "i",
-);
-const DAY_MONTH_CLOCK = new RegExp(
-  `${RESET_PREFIX}(?:${WEEKDAY_PAT},?\\s+)?(\\d{1,2})\\s+(${MONTH_PAT})(?:,?\\s+(\\d{4}))?${DATE_TIME_SEP}${CLOCK_TAIL}`,
-  "i",
-);
-const WEEKDAY_CLOCK = new RegExp(`${RESET_PREFIX}(${WEEKDAY_PAT})${DATE_TIME_SEP}${CLOCK_TAIL}`, "i");
+function calendarPatterns(prefix: string) {
+  return {
+    monthDay: new RegExp(
+      `${prefix}(?:${WEEKDAY_PAT},?\\s+)?(${MONTH_PAT})\\s+(\\d{1,2})(?:,\\s*(\\d{4}))?${DATE_TIME_SEP}${CLOCK_TAIL}`,
+      "i",
+    ),
+    dayMonth: new RegExp(
+      `${prefix}(?:${WEEKDAY_PAT},?\\s+)?(\\d{1,2})\\s+(${MONTH_PAT})(?:,?\\s+(\\d{4}))?${DATE_TIME_SEP}${CLOCK_TAIL}`,
+      "i",
+    ),
+    weekday: new RegExp(`${prefix}(${WEEKDAY_PAT})${DATE_TIME_SEP}${CLOCK_TAIL}`, "i"),
+  };
+}
+
+const EXPLICIT_CALENDAR = calendarPatterns(EXPLICIT_RESET_PREFIX);
+const ANY_CALENDAR = calendarPatterns(ANY_RESET_PREFIX);
+
+function clockPatterns(prefix: string): [RegExp, RegExp] {
+  return [
+    new RegExp(`${prefix}(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)\\b`, "i"),
+    new RegExp(`${prefix}(\\d{1,2}):(\\d{2})\\b`, "i"),
+  ];
+}
+
+const EXPLICIT_CLOCK = clockPatterns(EXPLICIT_RESET_PREFIX);
+const ANY_CLOCK = clockPatterns(ANY_RESET_PREFIX);
 
 function validCalendarDate(year: number, month: number, day: number): boolean {
   const date = new Date(Date.UTC(year, month - 1, day));
@@ -407,9 +429,13 @@ function parseClockTime(
  * Date- and weekday-qualified clock times such as `resets Jan 6, 10am (Asia/Shanghai)`,
  * `resets 6 Jan at 14:00`, `resets Tue, Jan 6 at 10am`, or `resets Mon 10am`.
  */
-function calendarClock(text: string, now: Date): Date | null {
-  const monthDay = MONTH_DAY_CLOCK.exec(text);
-  const dayMonth = monthDay ? null : DAY_MONTH_CLOCK.exec(text);
+function calendarClock(
+  text: string,
+  now: Date,
+  patterns: ReturnType<typeof calendarPatterns>,
+): Date | null {
+  const monthDay = patterns.monthDay.exec(text);
+  const dayMonth = monthDay ? null : patterns.dayMonth.exec(text);
   const dateMatch = monthDay ?? dayMonth;
   if (dateMatch) {
     const monthText = (monthDay ? dateMatch[1] : dateMatch[2]).toLowerCase();
@@ -435,7 +461,7 @@ function calendarClock(text: string, now: Date): Date | null {
       : null;
   }
 
-  const weekdayMatch = WEEKDAY_CLOCK.exec(text);
+  const weekdayMatch = patterns.weekday.exec(text);
   if (weekdayMatch) {
     const weekday = WEEKDAYS[weekdayMatch[1].toLowerCase()];
     const time = parseClockTime(weekdayMatch[2], weekdayMatch[3], weekdayMatch[4], weekdayMatch[5], weekdayMatch[6]);
@@ -457,10 +483,8 @@ function calendarClock(text: string, now: Date): Date | null {
  * `resets at 15:30`, `resets 3pm`, `resets 3pm (Asia/Tokyo)`. A named zone is honoured; without
  * one the daemon's local time applies, as before.
  */
-function clock(text: string, now: Date): Date | null {
-  const match =
-    /(?:resets?|renews?|available again|try again)(?:\s+(?:at|on|after))?\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i.exec(text) ??
-    /(?:resets?|renews?|available again|try again)(?:\s+(?:at|on|after))?\s+(\d{1,2}):(\d{2})\b/i.exec(text);
+function clock(text: string, now: Date, patterns: readonly RegExp[]): Date | null {
+  const match = patterns.map((pattern) => pattern.exec(text)).find((found) => found !== null) ?? null;
   if (!match) return null;
   let hour = Number(match[1]);
   const minute = match[2] ? Number(match[2]) : 0;
@@ -485,7 +509,17 @@ function clock(text: string, now: Date): Date | null {
 
 /** The instant a notice states, or null when it states none this parser understands. */
 export function parseResetAt(text: string, now: Date = new Date()): Date | null {
-  for (const parse of [absolute, calendarClock, clock, relative]) {
+  const parsers: Array<(value: string, at: Date) => Date | null> = [
+    absolute,
+    (value, at) => calendarClock(value, at, EXPLICIT_CALENDAR),
+    (value, at) => clock(value, at, EXPLICIT_CLOCK),
+    explicitRelative,
+    // Retry hints are a fallback only; an explicit reset clause always wins over them.
+    (value, at) => calendarClock(value, at, ANY_CALENDAR),
+    (value, at) => clock(value, at, ANY_CLOCK),
+    relative,
+  ];
+  for (const parse of parsers) {
     const parsed = positive(parse(text, now), now);
     if (!parsed) continue;
     // A reset months or years away would park the account forever; try the other formats so a

@@ -9,7 +9,6 @@ export const ptBR = {
     confirm: "Confirmar limite",
     confirmCount_one: "{{count}} para confirmar",
     confirmCount_other: "{{count}} para confirmar",
-    resumesSoon: "Retoma <1m",
     resumesDue: "Retomada pendente",
     resumesIn: "Retoma {{countdown}}",
     resumesCount_one: "{{count}} aguardando",

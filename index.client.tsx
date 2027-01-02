@@ -53,7 +53,6 @@ function RelayItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
 function RelayWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   const { t } = useRelayI18n();
   const list = useRpc(listRpc);
-  useRelayUpdates(RELAY_LIST_KEY);
   const data = useQuery({
     queryKey: RELAY_LIST_KEY,
     queryFn: () => list({}),

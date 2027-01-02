@@ -13,7 +13,6 @@ export const ru = {
     confirmCount_few: "{{count}} на проверке",
     confirmCount_many: "{{count}} на проверке",
     confirmCount_other: "{{count}} на проверке",
-    resumesSoon: "Продолжит <1м",
     resumesDue: "Ожидает продолжения",
     resumesIn: "Продолжит {{countdown}}",
     resumesCount_one: "{{count}} ждёт",

@@ -9,7 +9,6 @@ export const es = {
     confirm: "Confirmar límite",
     confirmCount_one: "{{count}} por confirmar",
     confirmCount_other: "{{count}} por confirmar",
-    resumesSoon: "Reanuda <1m",
     resumesDue: "Reanudación pendiente",
     resumesIn: "Reanuda {{countdown}}",
     resumesCount_one: "{{count}} en espera",

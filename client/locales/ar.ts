@@ -17,7 +17,6 @@ export const ar = {
     confirmCount_few: "{{count}} بانتظار التأكيد",
     confirmCount_many: "{{count}} بانتظار التأكيد",
     confirmCount_other: "{{count}} بانتظار التأكيد",
-    resumesSoon: "يستأنف خلال <1د",
     resumesDue: "جاهز للاستئناف",
     resumesIn: "يستأنف {{countdown}}",
     resumesCount_zero: "{{count}} بالانتظار",

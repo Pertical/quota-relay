@@ -7,7 +7,6 @@ export const ja = {
     title: "Quota Relay の状態",
     confirm: "上限を確認",
     confirmCount_other: "{{count}} 件確認待ち",
-    resumesSoon: "1分未満で再開",
     resumesDue: "再開待ち",
     resumesIn: "{{countdown}}に再開",
     resumesCount_other: "{{count}} 件待機中",

@@ -26,14 +26,15 @@ export function useAutosave<Values extends object>(
   const inFlightRef = useRef<Promise<unknown>>(Promise.resolve());
   const flushQueueRef = useRef<Partial<Values>>({});
   const flushScheduledRef = useRef(false);
+  const flushPromiseRef = useRef<Promise<boolean>>(Promise.resolve(true));
   const latest = useRef({ settings, pending, onResult });
   latest.current = { settings, pending, onResult };
 
-  const flush = (patch: Partial<Values>) => {
+  const flush = (patch: Partial<Values>): Promise<boolean> => {
     const merged = { ...latest.current.pending, ...patch };
-    if (Object.keys(merged).length === 0) return;
+    if (Object.keys(merged).length === 0) return Promise.resolve(true);
     flushQueueRef.current = { ...flushQueueRef.current, ...merged };
-    if (flushScheduledRef.current) return;
+    if (flushScheduledRef.current) return flushPromiseRef.current;
     flushScheduledRef.current = true;
     const task = inFlightRef.current
       .catch(() => undefined)
@@ -41,18 +42,20 @@ export function useAutosave<Values extends object>(
         const toSave = flushQueueRef.current;
         flushQueueRef.current = {};
         flushScheduledRef.current = false;
-        if (Object.keys(toSave).length === 0) return;
+        if (Object.keys(toSave).length === 0) return true;
         const now = latest.current.settings;
-        if (now.status !== "ready" || !now.values || now.revision === undefined) return;
+        if (now.status !== "ready" || !now.values || now.revision === undefined) return false;
         const ok = await now.save({ ...now.values, ...toSave }, now.revision).catch(() => false);
-        if (ok) return;
+        if (ok) return true;
         // Another device may have written during unmount; reload once and merge our fields on top.
         await latest.current.settings.reload().catch(() => undefined);
         const refreshed = latest.current.settings;
-        if (refreshed.status !== "ready" || !refreshed.values || refreshed.revision === undefined) return;
-        await refreshed.save({ ...refreshed.values, ...toSave }, refreshed.revision).catch(() => false);
+        if (refreshed.status !== "ready" || !refreshed.values || refreshed.revision === undefined) return false;
+        return await refreshed.save({ ...refreshed.values, ...toSave }, refreshed.revision).catch(() => false);
       });
+    flushPromiseRef.current = task;
     inFlightRef.current = task;
+    return task;
   };
 
   useEffect(() => {

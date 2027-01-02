@@ -253,3 +253,23 @@ test("explicit reset clauses outrank retry hints, and fixed UTC/GMT offsets are 
   assert.equal(parseResetAt("resets 3pm GMT+8", now)?.toISOString(), "2027-01-02T07:00:00.000Z");
   assert.equal(parseResetAt("resets 3pm (UTC-5)", now)?.toISOString(), "2027-01-02T20:00:00.000Z");
 });
+
+test("a retry clock never outranks an explicit reset duration or clock", () => {
+  const now = new Date("2027-01-02T00:00:00.000Z");
+  assert.equal(
+    parseResetAt("Try again at 10am. Resets in 2 hours.", now)?.toISOString(),
+    "2027-01-02T02:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Resets in 2 hours. Try again at 10am.", now)?.toISOString(),
+    "2027-01-02T02:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Try again at 10am. Resets at 3pm (UTC).", now)?.toISOString(),
+    "2027-01-02T15:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Try again at 10am (UTC).", now)?.toISOString(),
+    "2027-01-02T10:00:00.000Z",
+  );
+});

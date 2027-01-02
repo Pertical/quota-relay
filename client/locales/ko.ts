@@ -7,7 +7,6 @@ export const ko = {
     title: "Quota Relay 상태",
     confirm: "한도 확인",
     confirmCount_other: "{{count}}개 확인 필요",
-    resumesSoon: "1분 미만 후 재개",
     resumesDue: "재개 대기",
     resumesIn: "{{countdown}} 재개",
     resumesCount_other: "{{count}}개 대기 중",
