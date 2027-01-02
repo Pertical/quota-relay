@@ -34,6 +34,18 @@
 - **More informative Quota Relay screen.** Handed-off cards show the account/model that took over
   and the expected return or reset time, with **Open** actions on Scheduled, Handed off, and
   Last 24 hours rows.
+- **Smarter handoff briefs.** Handoffs keep the opening goal alongside your latest substantive
+  instructions, skipping bare acknowledgments such as `"yes"`, `"proceed"`, or `"resume"`, and scan
+  further back in long timelines.
+- **Manual `/handoff` and Command Center actions.** Run `/handoff [provider/model]` in any idle
+  session (or use the Command Center) to move a task right away, even when automatic handoffs are
+  off or no fallback list is set.
+- **Sidebar workspace badges and countdowns.** Workspaces show waiting, confirm, or handoff status
+  directly in the sidebar, and cards display relative countdowns alongside clock times.
+- **Quick-add fallback accounts.** Turning on **Automatic handoffs** with an empty list offers
+  one-tap buttons to add ready accounts right from the Quota Relay screen.
+- **Simplified Chinese UI.** The screen, settings, sidebar labels, badges, and commands follow
+  Paseo's language setting in English and Simplified Chinese.
 
 ## 0.5.2
 

@@ -7,7 +7,7 @@ import { coversWholeAccount, isLimitNotice, isStructuredLimit, isSubscriptionLim
 import { rankTargets, targetHeadroom } from "../shared/headroom";
 import { separateQuota, sharesQuota } from "../shared/early";
 import { parseUsage, reconcileAccountsWithUsage, type UsageInfo } from "../shared/usage";
-import { DEFAULT_PROMPT, RECONNECT_PROMPT, type Settings } from "../shared/settings";
+import { DEFAULT_PROMPT, RECONNECT_PROMPT, relaySettings, type Settings } from "../shared/settings";
 import { pruneJobs, readJobs, writeJobs, type Job } from "./jobs";
 import { readAccounts, writeAccounts } from "./accounts-store";
 
@@ -17,7 +17,7 @@ export interface EngineApi {
     /** Every agent Paseo knows, used to read the names and projects it shows. Older hosts may not provide it. */
     list?(options?: { timeout?: number }): Promise<{
       entries?: Array<{
-        agent?: { id?: unknown; title?: unknown } | null;
+        agent?: { id?: unknown; title?: unknown; workspaceId?: unknown } | null;
         project?: { projectName?: unknown; workspaceName?: unknown } | null;
       } | null>;
     } | null>;
@@ -66,6 +66,8 @@ export interface AgentSnapshot {
   metadata?: Record<string, unknown> | null;
   model?: string | null;
   runtimeInfo?: { model?: string | null } | null;
+  background?: boolean | null;
+  parentAgentId?: string | null;
 }
 
 type ProviderEntry = { provider?: unknown; models?: unknown; status?: unknown; enabled?: unknown } | null;
@@ -95,6 +97,7 @@ export interface AgentRefresh {
 export interface LiveAgent {
   displayName: string | null;
   projectName: string | null;
+  workspaceId: string | null;
 }
 
 /** A stored job plus the live session title and project Paseo shows for it. */
@@ -654,11 +657,16 @@ export function createEngine(
     });
   }
 
-  async function briefContext(api: EngineApi, event: TurnEvent, turn: TurnContext): Promise<{ requests: string[]; files: string[] }> {
+  async function briefContext(
+    api: EngineApi,
+    event: TurnEvent,
+    turn: TurnContext,
+  ): Promise<{ requests: string[]; files: string[]; lastAssistant: string | null }> {
     const isUser = (text: string) => !isSyntheticUserMessage(text);
 
     let own = turn.user;
     const files = new Set<string>();
+    let lastAssistant: string | null = null;
     try {
       const timeline = api.agents.ref(event.agent.id).timeline;
       const requestsIn = (entries: unknown[]): string[] =>
@@ -671,12 +679,21 @@ export function createEngine(
         (await withTimeout(timeline.refetch({ direction: "tail", limit: REQUEST_SCAN_ENTRIES }), MODEL_LOOKUP_MS, "timeline"))
           ?.entries ?? [];
       for (const entry of recent) {
-        const path = editedPath(timelineItem(entry));
+        const item = timelineItem(entry);
+        const path = editedPath(item);
         if (path) files.add(path);
+        if (
+          item?.type === "assistant_message" &&
+          typeof item.text === "string" &&
+          item.text.trim() &&
+          !item.text.startsWith(SYSTEM_ERROR_PREFIX)
+        ) {
+          lastAssistant = item.text;
+        }
       }
       let scanned = requestsIn(recent);
       if (scanned.length > 0) own = scanned;
-      if (scanned.length < MAX_REQUESTS && recent.length >= REQUEST_SCAN_ENTRIES) {
+      if (recent.length >= REQUEST_SCAN_ENTRIES) {
         const older = await withTimeout(
           timeline.refetch({ direction: "tail", limit: REQUEST_DEEP_SCAN_ENTRIES }),
           MODEL_LOOKUP_MS,
@@ -691,7 +708,7 @@ export function createEngine(
 
     const carried = event.agent.metadata?.[REQUESTS_KEY];
     const inherited = Array.isArray(carried) ? carried.filter((text): text is string => typeof text === "string") : [];
-    return { requests: [...inherited, ...own.filter(isUser)], files: [...files].slice(-MAX_BRIEF_FILES) };
+    return { requests: [...inherited, ...own.filter(isUser)], files: [...files].slice(-MAX_BRIEF_FILES), lastAssistant };
   }
 
   /**
@@ -808,6 +825,7 @@ export function createEngine(
     settings: Settings,
     turn: TurnContext,
     hop: number,
+    manual?: { targets: FallbackTarget[] | null },
   ): Promise<HandoffResult> {
     const chain = parseChain(settings.fallbackChain);
     const now = new Date();
@@ -820,9 +838,28 @@ export function createEngine(
       : null;
     if (hostProviders) hostProvidersCache = { at: Date.now(), providers: hostProviders };
     const free = await applyAccountReconcile(usage, now, hostProviders);
+    const explicit = manual?.targets ?? null;
+    const autoDiscover = Boolean(manual && !explicit && chain.length === 0);
+    const rawCandidates = explicit
+      ? explicit
+      : chain.length > 0
+        ? candidateTargets(chain, event.agent.provider)
+        : (entries ?? [])
+            .filter(
+              (entry): entry is { provider: string; models?: unknown; status?: unknown; enabled?: unknown } =>
+                typeof entry?.provider === "string" &&
+                entry.provider !== event.agent.provider &&
+                entry.enabled !== false &&
+                entry.status === "ready",
+            )
+            .map((entry) => ({ provider: entry.provider, model: null }));
     const resolvable: FallbackTarget[] = [];
     const skipped: string[] = [];
-    for (const candidate of candidateTargets(chain, event.agent.provider)) {
+    for (const candidate of rawCandidates) {
+      if (explicit) {
+        resolvable.push(candidate);
+        continue;
+      }
       const entry = entries?.find((item) => item?.provider === candidate.provider);
       if (isCooling(free, candidate.provider, now)) {
         skipped.push(`${targetSelector(candidate)} is out of quota`);
@@ -837,12 +874,14 @@ export function createEngine(
       await Promise.all(resolvable.map((candidate) => resolveTarget(api, candidate, entries)))
     ).filter((target): target is FallbackTarget => target !== null);
     const cameFrom = event.agent.metadata?.[FROM_KEY];
-    const ranked = rankTargets(candidates, usage, {
-      hostProviders,
-      now,
-      mostQuotaFirst: settings.rebalance,
-      cameFrom: typeof cameFrom === "string" ? cameFrom : null,
-    });
+    const ranked = explicit
+      ? { eligible: candidates, skipped: [] }
+      : rankTargets(candidates, usage, {
+          hostProviders,
+          now,
+          mostQuotaFirst: settings.rebalance || autoDiscover,
+          cameFrom: typeof cameFrom === "string" ? cameFrom : null,
+        });
     if (ranked.eligible.length === 0) {
       const why = [...skipped, ...ranked.skipped].join("; ") || "no other account is listed";
       console.error(`[quota-relay] ${event.agent.id} stays on its account: ${why}`);
@@ -861,8 +900,9 @@ export function createEngine(
       files: context.files,
       // Off by default: the replacement may be a different vendor, and assistant text can
       // contain anything the agent read. The brief tells it to inspect the working tree instead.
-      lastAssistant: settings.handoffIncludeLastMessage ? turn.assistant.at(-1) ?? null : null,
+      lastAssistant: settings.handoffIncludeLastMessage ? turn.assistant.at(-1) ?? context.lastAssistant : null,
       conversationAgentId: settings.handoffReadConversation ? event.agent.id : null,
+      reason: manual ? "manual" : "limit",
     });
 
     const base = event.agent.title ?? "Untitled";
@@ -1461,7 +1501,11 @@ export function createEngine(
     hop: number,
     reset: Date | null,
     now: Date,
-    options: { requireConfirm?: boolean } = {},
+    options: {
+      requireConfirm?: boolean;
+      manual?: { targets: FallbackTarget[] | null };
+      onCreated?: (id: string | null, target: string) => void;
+    } = {},
   ): Promise<"handed-off" | "already-moving" | "failed" | "cancelled"> {
     // Turn events may overlap. The first claim creates the only replacement; a parallel event
     // stops here and lets that handoff record its outcome instead of starting a second agent.
@@ -1495,6 +1539,7 @@ export function createEngine(
             status: "pending",
             sentAt: null,
             returnedAt: null,
+            workspaceId: event.agent.workspaceId ?? null,
           },
         ];
         await saveJobs();
@@ -1502,7 +1547,7 @@ export function createEngine(
       });
       if (claim !== "claimed") return claim;
 
-      const moved = await handoff(api, event, settings, turn, hop);
+      const moved = await handoff(api, event, settings, turn, hop, options.manual);
       if (moved.kind !== "failed") {
         const recorded = await serialize(async () => {
           const current = await jobs();
@@ -1552,6 +1597,7 @@ export function createEngine(
         } else {
           marked.delete(event.agent.id);
         }
+        options.onCreated?.(moved.kind === "ok" ? moved.id : null, formatTarget(moved.target));
         return "handed-off";
       }
 
@@ -1829,6 +1875,7 @@ export function createEngine(
           status: "pending",
           sentAt: null,
           returnedAt: null,
+          workspaceId: event.agent.workspaceId ?? null,
           ...(stop.cause ? { cause: stop.cause } : stop.transient ? {} : limitHit(now, event.agent.model)),
         },
       ];
@@ -2102,9 +2149,11 @@ export function createEngine(
         const id = entry?.agent?.id;
         if (typeof id !== "string") continue;
         const projectName = entry?.project?.projectName;
+        const workspaceId = entry?.agent?.workspaceId;
         agents.set(id, {
           displayName: sessionDisplayName(entry?.agent?.title, entry?.project?.workspaceName),
           projectName: typeof projectName === "string" && projectName.trim() ? projectName : null,
+          workspaceId: typeof workspaceId === "string" && workspaceId.trim() ? workspaceId : null,
         });
       }
     } catch (error) {
@@ -2124,7 +2173,12 @@ export function createEngine(
       jobs: current.map((job) => {
         const agent = live.get(job.agentId);
         // A live session with no name is not a reason to resurrect the old one.
-        return { ...job, title: agent ? agent.displayName : job.title, projectName: agent?.projectName ?? null };
+        return {
+          ...job,
+          title: agent ? agent.displayName : job.title,
+          projectName: agent?.projectName ?? null,
+          workspaceId: agent?.workspaceId ?? job.workspaceId ?? null,
+        };
       }),
       accounts: currentAccounts,
       // History shows the name Paseo uses now, falling back to the name saved with the outcome.
@@ -2382,5 +2436,83 @@ export function createEngine(
     return sendReturn(api, job, settings, new Date(), true);
   }
 
-  return { onTurnAfter, tick, list, cancel, resumeNow, returnNow, clearAccount };
+  /** Hands an agent off immediately on user request, even when automatic switching is off. */
+  async function handoffNow(
+    api: EngineApi,
+    agentId: string,
+    targetText?: string,
+  ): Promise<{ ok: boolean; handoffAgentId: string | null; target: string | null; error: string | null }> {
+    const trimmed = targetText?.trim() ?? "";
+    const explicitTargets = trimmed ? parseChain(trimmed) : null;
+    if (trimmed && (!explicitTargets || explicitTargets.length === 0)) {
+      return { ok: false, handoffAgentId: null, target: null, error: "Could not parse the target account" };
+    }
+    const settings = (await readSettings()) ?? relaySettings.schema.parse({});
+    let refreshed: AgentRefresh | null = null;
+    try {
+      refreshed = await api.agents.ref(agentId).refresh();
+    } catch {
+      return { ok: false, handoffAgentId: null, target: null, error: "Could not read the agent" };
+    }
+    const snapshot = refreshed?.agent ?? null;
+    if (!snapshot || snapshot.archivedAt) {
+      return { ok: false, handoffAgentId: null, target: null, error: "The agent is gone" };
+    }
+    if (snapshot.status === "running") {
+      return { ok: false, handoffAgentId: null, target: null, error: "Wait for the current turn to finish before handing off" };
+    }
+    if (snapshot.background) {
+      return { ok: false, handoffAgentId: null, target: null, error: "Background helper agents cannot be handed off" };
+    }
+    if (snapshot.parentAgentId) {
+      return { ok: false, handoffAgentId: null, target: null, error: "Sub-agents cannot be handed off" };
+    }
+    const workspaceId = snapshot.workspaceId ?? null;
+    if (!workspaceId) {
+      return { ok: false, handoffAgentId: null, target: null, error: "This agent has no workspace" };
+    }
+    const provider = snapshot.provider ?? null;
+    if (!provider) {
+      return { ok: false, handoffAgentId: null, target: null, error: "Could not determine the agent's provider" };
+    }
+    const liveTitle = sessionDisplayName(snapshot.title, refreshed?.project?.workspaceName);
+    const now = new Date();
+    const syntheticEvent: TurnEvent = {
+      agent: {
+        id: agentId,
+        provider,
+        title: liveTitle,
+        workspaceId,
+        cwd: snapshot.cwd ?? undefined,
+        metadata: snapshot.metadata ?? null,
+        parentAgentId: null,
+        model: modelOf(snapshot),
+      },
+      turnId: `manual-${now.toISOString()}`,
+      outcome: { kind: "completed" },
+    };
+    if (await handedOff(api, syntheticEvent.agent)) {
+      return { ok: false, handoffAgentId: null, target: null, error: "This session was already handed off" };
+    }
+    const hop = Number(snapshot.metadata?.[HOP_KEY] ?? 0);
+    const reset = coolingUntil(await accounts(), provider, now);
+    const emptyTurn: TurnContext = { user: [], assistant: [], errors: [], toolCalls: 0, reasoning: 0, ending: null, startedAt: null };
+    let created: { id: string | null; target: string } | null = null;
+    const result = await attemptHandoff(api, syntheticEvent, settings, emptyTurn, Number.isFinite(hop) ? hop : 0, reset, now, {
+      manual: { targets: explicitTargets },
+      onCreated: (id, target) => {
+        created = { id, target };
+      },
+    });
+    if (result === "handed-off" && created) {
+      const done = created as { id: string | null; target: string };
+      return { ok: true, handoffAgentId: done.id, target: done.target, error: null };
+    }
+    if (result === "already-moving") {
+      return { ok: false, handoffAgentId: null, target: null, error: "A handoff is already in progress" };
+    }
+    return { ok: false, handoffAgentId: null, target: null, error: "No other account with quota left is available" };
+  }
+
+  return { onTurnAfter, tick, list, cancel, resumeNow, returnNow, handoffNow, clearAccount };
 }

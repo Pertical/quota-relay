@@ -27,6 +27,8 @@ export const JobViewSchema = z.object({
   transient: z.boolean().optional(),
   /** Set when the resume waits out a connection failure instead of a usage limit. */
   cause: z.enum(["connection"]).optional(),
+  /** The workspace containing this session, used for sidebar workspace badges. */
+  workspaceId: z.string().nullable().optional(),
 });
 
 export type JobView = z.infer<typeof JobViewSchema>;
@@ -86,6 +88,21 @@ export const resumeNowRpc = defineRpc({
   name: "relay.resume-now",
   input: z.object({ agentId: z.string() }),
   output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});
+
+/** Hands an agent off right now, optionally to an explicit `provider` or `provider/model` target. */
+export const handoffNowRpc = defineRpc({
+  name: "relay.handoff-now",
+  input: z.object({
+    agentId: z.string().min(1),
+    target: z.string().trim().max(200).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    handoffAgentId: z.string().nullable(),
+    target: z.string().nullable(),
+    error: z.string().nullable(),
+  }),
 });
 
 /** Sends the original session back to review the replacement before its reset has arrived. */

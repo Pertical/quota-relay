@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createEngine, type EngineApi, type WaitingJob } from "./server/engine";
 import { buildProviderCatalog } from "./shared/providers";
 import { checkChain, parseChain } from "./shared/handoff";
-import { cancelRpc, checkChainRpc, clearAccountRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc } from "./shared/rpc";
+import { cancelRpc, checkChainRpc, clearAccountRpc, handoffNowRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc } from "./shared/rpc";
 import { parseUsage, type UsageInfo } from "./shared/usage";
 import { relaySettings, type Settings } from "./shared/settings";
 
@@ -35,6 +35,7 @@ const view = (job: WaitingJob) => ({
   subagent: job.subagent,
   transient: job.transient,
   cause: job.cause,
+  workspaceId: job.workspaceId ?? null,
 });
 
 export default function contribute(server: PluginServerContext) {
@@ -91,6 +92,10 @@ export default function contribute(server: PluginServerContext) {
   server.handle(resumeNowRpc, async ({ agentId }, context) => {
     const paseo = remember(context.paseo);
     return engine.resumeNow(paseo, agentId);
+  });
+  server.handle(handoffNowRpc, async ({ agentId, target }, context) => {
+    const paseo = remember(context.paseo);
+    return engine.handoffNow(paseo, agentId, target);
   });
   server.handle(returnNowRpc, async ({ agentId }, context) => {
     const paseo = remember(context.paseo);

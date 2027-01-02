@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { cancelRpc, checkChainRpc, clearAccountRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc, waitingJobs, type JobView } from "../shared/rpc";
+import { cancelRpc, checkChainRpc, clearAccountRpc, handoffNowRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc, waitingJobs, type JobView } from "../shared/rpc";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -201,7 +201,7 @@ test("chain entries are checked against the daemon's providers", () => {
 test("every RPC name is valid for Paseo (lowercase, digits, dot, dash, underscore)", () => {
   // Paseo's SDK rejects a contract whose name contains an uppercase letter at load time, which
   // takes the whole plugin down. This is cheaper than discovering it from a failed load.
-  for (const contract of [listRpc, cancelRpc, resumeNowRpc, returnNowRpc, clearAccountRpc, checkChainRpc, providerCatalogRpc]) {
+  for (const contract of [listRpc, cancelRpc, resumeNowRpc, returnNowRpc, handoffNowRpc, clearAccountRpc, checkChainRpc, providerCatalogRpc]) {
     assert.match(contract.name, /^[a-z][a-z0-9._-]*$/, contract.name);
   }
 });
@@ -722,4 +722,84 @@ test("handoff falls through to the next eligible target when creating the first 
   assert.equal(stored.kind, "handoff");
   assert.equal(stored.handoffAgentId, "agent-backup");
   assert.equal(stored.handoffTarget, "copilot/auto");
+});
+
+test("handoffNow works manually with explicit target, auto-discovery, and guards", async () => {
+  const path = join(dir, "handoff-now.json");
+  const created: Array<{ provider: string; prompt: string }> = [];
+  let status = "idle";
+  let parentAgentId: string | null = null;
+  const api: EngineApi = {
+    agents: {
+      list: async () => ({
+        entries: [{ agent: { id: "agent-1", title: "Task", workspaceId: "wks-live" }, project: { projectName: "own" } }],
+      }),
+      ref: () => ({
+        refresh: async () => ({
+          agent: {
+            provider: "claude",
+            title: "Task",
+            workspaceId: "wks-1",
+            status,
+            parentAgentId,
+            metadata: {},
+          },
+        }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Migrate auth" })] }) },
+      }),
+    },
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          { provider: "claude", status: "ready", enabled: true, models: [{ id: "claude-opus-5-6", isDefault: true }] },
+          { provider: "codex", status: "ready", enabled: true, models: [{ id: "gpt-6", isDefault: true }] },
+        ],
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts) => {
+            created.push({ provider: opts.config.provider, prompt: opts.prompt });
+            return { id: "agent-manual-new" };
+          },
+        },
+      }),
+    },
+  };
+  const offSettings: Settings = { ...settings, autoSwitch: false, fallbackChain: "" };
+  const engine = createEngine(async () => offSettings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+
+  // Guards: running and sub-agent.
+  status = "running";
+  assert.equal((await engine.handoffNow(api, "agent-1")).ok, false);
+  status = "idle";
+  parentAgentId = "parent-1";
+  assert.equal((await engine.handoffNow(api, "agent-1")).ok, false);
+  parentAgentId = null;
+
+  // Auto-discovery with autoSwitch off and empty fallbackChain.
+  const auto = await engine.handoffNow(api, "agent-1");
+  assert.deepEqual(auto, { ok: true, handoffAgentId: "agent-manual-new", target: "codex/gpt-6", error: null });
+  assert.equal(created[0].provider, "codex/gpt-6");
+  assert.match(created[0].prompt, /which the user handed off to this account\./);
+  assert.match(created[0].prompt, /Migrate auth/);
+
+  // Explicit target works on a separate agent even when autoSwitch is off.
+  const explicitPath = join(dir, "handoff-now-explicit.json");
+  const explicitEngine = createEngine(async () => offSettings, {
+    jobs: explicitPath,
+    accounts: `${explicitPath}.a`,
+    history: `${explicitPath}.h`,
+  });
+  const explicit = await explicitEngine.handoffNow(api, "agent-1", "antigravity/gemini-4-neon");
+  assert.deepEqual(explicit, {
+    ok: true,
+    handoffAgentId: "agent-manual-new",
+    target: "antigravity/gemini-4-neon",
+    error: null,
+  });
+  const listed = await explicitEngine.list(api);
+  assert.equal(listed.jobs[0].workspaceId, "wks-live");
 });

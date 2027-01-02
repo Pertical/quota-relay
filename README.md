@@ -38,10 +38,19 @@ chosen from Paseo's providers and models. Only providers with quota left, or rel
 report usage, are offered. Each model shows what is left for it, since some providers meter their
 models separately. Each account also has a **Thinking level**, when its model offers a choice.
 
-When a task has moved, its card under **Handed off** has **Return**, **Open** and **Dismiss**.
+When a task has moved, its card under **Handed off** has **Return**, **Open new**, **Original** and **Dismiss**.
 **Return** asks the original session to review the replacement's work. Turn on **Return to the
 original session after its reset** to do that automatically when the original account has quota
 again; the replacement is archived after the original's review turn completes.
+
+You can also move any idle session by hand with `/handoff` (or `/handoff provider/model`), or from
+the Command Center with **Hand off this session**. With no accounts listed yet, turning on
+**Automatic handoffs** offers one-tap buttons for ready accounts, and `/handoff` picks another
+ready account with quota left automatically.
+
+The plugin UI follows Paseo's language setting in English and Simplified Chinese (`zh-CN`).
+Workspaces with waiting, unconfirmed, or handed-off sessions also show a compact status badge in
+the sidebar.
 
 If Paseo's provider list can't be read, the same field accepts the text form: provider ids in
 order, with `/model` to pick a model and a thinking level in parentheses after a space, as in
@@ -68,7 +77,8 @@ order, with `/model` to pick a model and a thinking level in parentheses after a
   wrapping around at the end. The order is followed exactly; accounts that are out, or under 5%, are
   skipped, and one Paseo has no usage for is assumed to have quota. If every account is out, or
   the reset is under 15 minutes away, the task waits for its own reset. The new agent gets a short brief: the stopped agent's
-  Paseo id, your recent requests and answers to its questions, the folder the stopped agent was
+  Paseo id, your opening request and latest substantive instructions (skipping bare replies like
+  "yes" or "proceed"), answers to its questions, the folder the stopped agent was
   working in, and the files it edited (paths only). It is told to inspect the working tree first.
 - **Read the conversation.** Off by default. Turn on **Let the new agent read the stopped agent's
   conversation** to have the brief tell the new agent to read the stopped agent's messages, through
