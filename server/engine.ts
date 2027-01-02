@@ -97,9 +97,9 @@ export interface LiveAgent {
   projectName: string | null;
 }
 
-/** A stored job plus the live session name and project Paseo shows for it. */
+/** A stored job plus the live session title and project Paseo shows for it. */
 export interface WaitingJob extends Job {
-  /** The inherited `title` is the session name Paseo displays, not the agent's first line. */
+  /** The inherited `title` is the session's own agent title, falling back to its workspace name. */
   projectName: string | null;
 }
 
@@ -235,12 +235,12 @@ const codeOf = (error: unknown): string => {
 };
 
 /**
- * Paseo displays a session by its workspace name; the agent title is text generated from the
- * first user message. Fall back to that title only when this host does not report a workspace.
+ * Sessions are named by their own agent title so multiple sessions in one workspace stay
+ * distinct. Fall back to the workspace name only when the agent itself has no title.
  */
-function sessionDisplayName(workspaceName: unknown, agentTitle: unknown): string | null {
-  for (const value of [workspaceName, agentTitle]) {
-    if (typeof value === "string" && value.trim()) return value;
+function sessionDisplayName(...candidates: unknown[]): string | null {
+  for (const value of candidates) {
+    if (typeof value === "string" && value.trim()) return value.trim();
   }
   return null;
 }
@@ -700,13 +700,13 @@ export function createEngine(
   }
 
   /**
-   * The turn event's title can be empty or the text Paseo generated from the first message. Label
-   * the task with the session name the user sees instead.
+   * The turn event's title can be empty or stale after a rename. Label the task with the agent's
+   * live title, falling back to the event title and then the workspace name when untitled.
    */
   async function withSessionName(api: EngineApi, event: TurnEvent): Promise<TurnEvent> {
     try {
       const live = await withTimeout(api.agents.ref(event.agent.id).refresh(), TITLE_LOOKUP_MS, "refresh");
-      const title = sessionDisplayName(live?.project?.workspaceName, event.agent.title ?? live?.agent?.title);
+      const title = sessionDisplayName(live?.agent?.title, event.agent.title, live?.project?.workspaceName);
       return { ...event, agent: { ...event.agent, title, model: modelOf(live?.agent) } };
     } catch (error) {
       console.error(`[quota-relay] could not read the name of ${event.agent.id}`, codeOf(error));
@@ -776,8 +776,12 @@ export function createEngine(
     });
 
     let created: { id?: unknown } | null = null;
-    const rawTitle = `${event.agent.title ?? "Untitled"} → ${target.provider}`;
-    const title = rawTitle.length > MAX_AGENT_TITLE_CHARS ? rawTitle.slice(0, MAX_AGENT_TITLE_CHARS - 1).trimEnd() + "…" : rawTitle;
+    const suffix = ` → ${target.provider}`;
+    const base = event.agent.title ?? "Untitled";
+    const maxBase = Math.max(1, MAX_AGENT_TITLE_CHARS - suffix.length);
+    const clippedBase = base.length > maxBase ? `${base.slice(0, maxBase - 1).trimEnd()}…` : base;
+    const rawTitle = `${clippedBase}${suffix}`;
+    const title = rawTitle.length > MAX_AGENT_TITLE_CHARS ? `${rawTitle.slice(0, MAX_AGENT_TITLE_CHARS - 1).trimEnd()}…` : rawTitle;
     try {
       created = await api.workspaces.ref(workspaceId).agents.create({
         // A retried hook for the same stop must not start a second replacement.
@@ -1142,10 +1146,13 @@ export function createEngine(
       return { ok: false, error: `Could not send (${codeOf(error)})` };
     }
 
+    const liveTitle = sessionDisplayName(sourceAgent.title, source?.project?.workspaceName);
+
     await serialize(async () => {
       const list = await jobs();
       const target = list.find((entry) => entry.agentId === job.agentId && entry.kind === "handoff");
       if (!target) return;
+      if (liveTitle && target.title !== liveTitle) target.title = liveTitle;
       target.returnedAt = now.toISOString();
       target.returnRetryAt = null;
       // A manual Return is the user taking the return back into their hands: start counting anew.
@@ -1257,7 +1264,7 @@ export function createEngine(
       record({
         at: new Date().toISOString(),
         agentId: job.agentId,
-        title: job.title,
+        title: afterArchive.title,
         provider: job.provider,
         outcome: "reclaimed",
         detail: archived > 0 ? `${archived} replacement${archived === 1 ? "" : "s"} archived` : "replacement already archived",
@@ -1826,7 +1833,7 @@ export function createEngine(
           }
         }
         // Paseo may name a session after the stop that scheduled this row. Keep that name.
-        const liveTitle = sessionDisplayName(refreshed?.project?.workspaceName, snapshot.title);
+        const liveTitle = sessionDisplayName(snapshot.title, refreshed?.project?.workspaceName);
 
         // A cancel, a re-plan, or a handoff may have landed while this loop awaited; never send
         // for a stale row, and never revive a source whose task already moved.
@@ -1984,7 +1991,7 @@ export function createEngine(
         if (typeof id !== "string") continue;
         const projectName = entry?.project?.projectName;
         agents.set(id, {
-          displayName: sessionDisplayName(entry?.project?.workspaceName, entry?.agent?.title),
+          displayName: sessionDisplayName(entry?.agent?.title, entry?.project?.workspaceName),
           projectName: typeof projectName === "string" && projectName.trim() ? projectName : null,
         });
       }
@@ -2120,7 +2127,7 @@ export function createEngine(
         });
       }
       if (canMove) {
-        const liveTitle = sessionDisplayName(refreshed?.project?.workspaceName, snapshot.title) ?? job.title;
+        const liveTitle = sessionDisplayName(snapshot.title, refreshed?.project?.workspaceName) ?? job.title;
         const turn = await readTurn(api, agentId, job.turnId ?? null);
         const syntheticEvent: TurnEvent = {
           agent: {
@@ -2172,10 +2179,12 @@ export function createEngine(
       }
       const waitUntil = reset ?? coolingUntil(await accounts(), job.provider, now);
       if (waitUntil && waitUntil.getTime() > now.getTime()) {
+        const liveTitle = sessionDisplayName(snapshot.title, refreshed?.project?.workspaceName);
         const scheduled = await serialize(async () => {
           const list = await jobs();
           const target = list.find((entry) => entry.agentId === agentId && entry.kind === "confirm" && entry.status === "pending");
           if (!target || list.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) return false;
+          if (liveTitle && target.title !== liveTitle) target.title = liveTitle;
           target.kind = "resume";
           target.dueAt = new Date(waitUntil.getTime() + jitter()).toISOString();
           target.baseline = snapshot.lastUserMessageAt ?? now.toISOString();
@@ -2196,7 +2205,7 @@ export function createEngine(
       if (reply === "unknown") return { ok: false, error: "Could not verify whether you replied to this agent" };
     }
 
-    const liveTitle = sessionDisplayName(refreshed?.project?.workspaceName, snapshot.title);
+    const liveTitle = sessionDisplayName(snapshot.title, refreshed?.project?.workspaceName);
 
     // A handoff may have been recorded, or still be creating its replacement, while this agent
     // was being refreshed. Never send the continue prompt into that window.

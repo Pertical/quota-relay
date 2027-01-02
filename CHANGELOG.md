@@ -12,6 +12,11 @@
 - **Early resets are seen when another account's usage is old.** Paseo dates its usage list by the
   oldest report, so an Antigravity reading from hours ago hid fresh Claude and Codex ones.
 - **A turn that began before the limit no longer marks the account as free.**
+- **Original session titles in shared workspaces.** Handoff replacement tabs, handoff cards, the
+  waiting list and recent activity now use each agent's own title instead of the workspace name,
+  falling back to the workspace name only when an agent is untitled.
+- **Automatic handoffs toggle on the Quota Relay screen.** Turn account switching on or off right
+  below **Automatic resumes** without opening plugin settings.
 
 ## 0.5.2
 

@@ -4,7 +4,7 @@ import { z } from "zod";
 export const JobViewSchema = z.object({
   agentId: z.string(),
   provider: z.string(),
-  /** The session name Paseo displays, which is its workspace name. */
+  /** The session's title in Paseo, falling back to its workspace name when untitled. */
   title: z.string().nullable(),
   /** The project Paseo shows for this session, so same-project sessions can be grouped. */
   projectName: z.string().nullable(),

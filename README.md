@@ -32,7 +32,8 @@ under its project and current session name, with the time it will continue. You 
 or cancel.
 
 To move tasks to another account instead of waiting, open **Settings → Quota Relay**, turn on
-**Switch account instead of waiting**, and add accounts in the order to try. Each account is
+**Switch account instead of waiting**, and add accounts in the order to try. Once accounts are set
+up, you can also turn **Automatic handoffs** on or off right from the **Quota Relay** screen. Each account is
 chosen from Paseo's providers and models. Only providers with quota left, or relays that don't
 report usage, are offered. Each model shows what is left for it, since some providers meter their
 models separately. Each account also has a **Thinking level**, when its model offers a choice.

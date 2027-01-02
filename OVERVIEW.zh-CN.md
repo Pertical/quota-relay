@@ -16,7 +16,7 @@
 
 额度重置后自动继续无需任何设置。其他功能默认关闭，需要在插件设置中开启。需要 Paseo 0.17 或更高版本。
 
-如需切换账号，请开启 **Switch account instead of waiting**（切换账号而不是等待），并按尝试顺序添加账号。这些账号必须已在 Paseo 中设置为提供商。切换会消耗另一个账号的额度。
+如需切换账号，请开启 **Switch account instead of waiting**（切换账号而不是等待），并按尝试顺序添加账号。这些账号必须已在 Paseo 中设置为提供商。添加账号后，你也可以直接在 Quota Relay 页面开关 **Automatic handoffs**（自动转移）。切换会消耗另一个账号的额度。
 
 在手机上，Quota Relay 位于侧边栏的 **Plugins**（插件）分组中。Paseo 会先在每台设备上请你允许运行插件代码。
 
@@ -26,7 +26,7 @@
 
 - **Automatic resumes**（自动继续）：总开关，默认开启。
 - **Also resume after a connection failure**（断线后也继续）：大约在 1、3、10、30 分钟后依次重试同一个智能体，绝不切换账号。
-- **Switch account instead of waiting**（切换账号而不是等待）：把任务转到下一个仍有额度的账号。
+- **Switch account instead of waiting**（切换账号而不是等待；Quota Relay 页面中为 **Automatic handoffs**）：把任务转到下一个仍有额度的账号。
 - **Accounts**（账号）：尝试顺序，每个账号可单独选择模型和思考级别。已知用完或剩余低于 5% 的账号会被跳过；没有用量数据的账号视为有额度。
 - **Prefer the account with the most quota left**（优先使用剩余额度最多的账号）：根据 Paseo 的用量数据选择，而不是按列表顺序。
 - **Maximum handoffs per task**（每个任务的最多转移次数）：默认一次。

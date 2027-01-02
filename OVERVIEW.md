@@ -24,7 +24,8 @@ Resuming after a limit needs no setup. Everything else is off until you turn it 
 settings. It requires Paseo 0.17 or newer.
 
 To switch accounts, turn on **Switch account instead of waiting** and add accounts in the order to
-try. They must already be set up as providers in Paseo. Switching spends the other account's quota.
+try. They must already be set up as providers in Paseo. Once accounts are added, you can also turn
+**Automatic handoffs** on or off right from the Quota Relay screen. Switching spends the other account's quota.
 
 On a phone, Quota Relay is in the sidebar under **Plugins**. Paseo asks you to allow the plugin's
 code on each device first.
@@ -34,7 +35,7 @@ code on each device first.
 - **Automatic resumes**: the master switch. On by default.
 - **Also resume after a connection failure**: tries the same agent again after about 1, 3, 10, then
   30 minutes. Never switches accounts.
-- **Switch account instead of waiting**: moves the task to the next account that is not out of quota.
+- **Switch account instead of waiting** (**Automatic handoffs** on the Quota Relay screen): moves the task to the next account that is not out of quota.
 - **Accounts**: the order to try, each with its own model and thinking level. An account known to be
   out, or under 5%, is skipped. One without usage data is assumed to have quota.
 - **Prefer the account with the most quota left**: uses Paseo's usage data instead of list order.

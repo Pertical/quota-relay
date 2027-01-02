@@ -4,9 +4,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useMemo, useState } from "react";
 import { Pressable, ScrollView, Text, View } from "react-native";
 import { groupByProject } from "../shared/group";
-import { candidateTargets, parseChain } from "../shared/handoff";
+import { candidateTargets, chainProviders, parseChain } from "../shared/handoff";
 import { cancelRpc, clearAccountRpc, listRpc, resumeNowRpc, returnNowRpc, waitingJobs, type JobView } from "../shared/rpc";
-import { relaySettings } from "../shared/settings";
+import { relaySettings, type Settings } from "../shared/settings";
+import { useAutosave } from "./autosave";
+import { handoffToggleDetail, resumeToggleDetail } from "./toggle";
 
 /** Shared with the sidebar row, so both read one query instead of polling twice. */
 export const RELAY_LIST_KEY = ["quota-relay", "list"] as const;
@@ -59,18 +61,31 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
     onSuccess: invalidate,
   });
 
+  const { pending: pendingSettings, change } = useAutosave<Settings>(settings, (ok, changed) => {
+    if (ok) {
+      setSaveError(null);
+      return;
+    }
+    const keys = Object.keys(changed);
+    if (keys.length === 1 && keys[0] === "autoSwitch") setSaveError("Could not save the automatic handoff setting");
+    else if (keys.length === 1 && keys[0] === "enabled") setSaveError("Could not save the automatic resume setting");
+    else setSaveError("Could not save settings");
+  });
+
   const settingsReady = settings.status === "ready";
-  const enabled = settingsReady && settings.values.enabled;
-  const reconnects = settingsReady && settings.values.resumeAfterDisconnect;
-  const toggle = () => {
-    if (settings.status !== "ready" || settings.saving) return;
+  const values: Settings | null = settingsReady ? { ...settings.values, ...pendingSettings } : null;
+  const enabled = values?.enabled ?? false;
+  const autoSwitch = values?.autoSwitch ?? false;
+  const reconnects = values?.resumeAfterDisconnect ?? false;
+  const toggleResumes = () => {
+    if (!values) return;
     setSaveError(null);
-    void settings.save({ ...settings.values, enabled: !settings.values.enabled }, settings.revision).then(async (ok) => {
-      if (!ok) {
-        setSaveError("Could not save the automatic resume setting");
-        await settings.reload().catch(() => undefined);
-      }
-    });
+    change({ enabled: !values.enabled });
+  };
+  const toggleHandoffs = () => {
+    if (!values || !values.enabled) return;
+    setSaveError(null);
+    change({ autoSwitch: !values.autoSwitch });
   };
 
   const styles = useMemo(
@@ -123,39 +138,50 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   const pending = waitingJobs(jobs);
   // Same-project sessions share one heading, so two "continue" sessions are distinguishable.
   const pendingGroups = groupByProject(pending);
-  const switchReady = settingsReady && settings.values.autoSwitch && settings.values.maxHops > 0;
-  const chain = switchReady ? parseChain(settings.values.fallbackChain) : [];
+  const configuredChain = values ? parseChain(values.fallbackChain) : [];
+  const configuredProviders = chainProviders(configuredChain);
+  const switchReady = Boolean(values && values.enabled && values.autoSwitch && values.maxHops > 0);
+  const chain = switchReady ? configuredChain : [];
 
   return (
     <ScrollView style={styles.screen} contentContainerStyle={styles.body}>
       <Text style={styles.title}>Quota Relay</Text>
       <Text style={styles.hint}>
-        When an agent stops at a usage limit, it continues after the reset, or moves to another
-        account if switching is on in settings.
+        When an agent stops at a usage limit, it continues after the reset, or hands off to another
+        account when automatic handoffs are on.
       </Text>
 
       <View style={styles.row}>
         <View style={{ gap: 2, flexShrink: 1 }}>
           <Text style={styles.name}>Automatic resumes</Text>
-          <Text style={styles.detail}>
-            {settingsReady
-              ? enabled
-                ? "On"
-                : "Off — nothing is scheduled or sent"
-              : settings.status === "loading"
-                ? "Loading settings…"
-                : "Settings are unavailable"}
-          </Text>
+          <Text style={styles.detail}>{resumeToggleDetail(settings.status, values)}</Text>
         </View>
         <Pressable
           accessibilityRole="switch"
-          accessibilityState={{ checked: enabled }}
+          accessibilityState={{ checked: enabled, disabled: !settingsReady }}
           accessibilityLabel="Automatic resumes"
-          disabled={!settingsReady || settings.saving}
-          onPress={toggle}
+          disabled={!settingsReady}
+          onPress={toggleResumes}
           style={[styles.button, enabled ? styles.primary : null, !settingsReady ? { opacity: 0.5 } : null]}
         >
           <Text style={enabled ? styles.primaryText : styles.buttonText}>{enabled ? "On" : "Off"}</Text>
+        </Pressable>
+      </View>
+
+      <View style={styles.row}>
+        <View style={{ gap: 2, flexShrink: 1 }}>
+          <Text style={styles.name}>Automatic handoffs</Text>
+          <Text style={styles.detail}>{handoffToggleDetail(settings.status, values, configuredProviders)}</Text>
+        </View>
+        <Pressable
+          accessibilityRole="switch"
+          accessibilityState={{ checked: autoSwitch, disabled: !settingsReady || !enabled }}
+          accessibilityLabel="Automatic handoffs"
+          disabled={!settingsReady || !enabled}
+          onPress={toggleHandoffs}
+          style={[styles.button, autoSwitch ? styles.primary : null, !settingsReady || !enabled ? { opacity: 0.5 } : null]}
+        >
+          <Text style={autoSwitch ? styles.primaryText : styles.buttonText}>{autoSwitch ? "On" : "Off"}</Text>
         </Pressable>
       </View>
 
