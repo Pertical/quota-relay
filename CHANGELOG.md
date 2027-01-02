@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Direct return when a replacement hits a limit.** If a replacement agent hits a subscription
+  limit and the original session already has quota back (with **Return after reset** enabled),
+  Quota Relay returns straight to the original session instead of starting a redundant second hop
+  onto the same provider (or making the replacement wait when **Max hops** is 1).
+- **Expired cooldowns and jobs are pruned on disk.** Entries expired on load are now persisted as
+  pruned on the first tick even when nothing is waiting.
+
 - **Choose the new agent's mode.** Each account in the fallback list has a **Mode** selector with
   the provider's modes (such as Claude's Bypass, Auto, Accept Edits, Always Ask and Plan, or Codex's
   Full Access and Auto-review). Without a choice the provider default applies, so picking a mode

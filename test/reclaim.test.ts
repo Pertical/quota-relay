@@ -1310,3 +1310,188 @@ test("a timed-out replacement refresh in replacementChainDead keeps the handoff 
   assert.equal(stored.kind, "handoff");
   assert.equal(stored.handoffAgentId, "agent-b");
 });
+
+const replacementLimitEvent = (agentId = "agent-b", provider = "antigravity"): TurnEvent => ({
+  agent: {
+    id: agentId,
+    provider,
+    title: "Task → antigravity",
+    workspaceId: "wks",
+    metadata: { "quota-relay.hop": 1 },
+  },
+  turnId: "turn-rep-limit",
+  outcome: {
+    kind: "failed",
+    error: { message: "Individual quota reached. Resets in 2 hours." },
+  },
+});
+
+function directReturnApi(
+  states: Record<string, AgentState>,
+  options: { usage?: unknown; onCreate?: () => void } = {},
+) {
+  const base = fakeApi(states);
+  const created: unknown[] = [];
+  const api: EngineApi = {
+    agents: base.api.agents,
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (input) => {
+            options.onCreate?.();
+            created.push(input);
+            return { id: "agent-c" };
+          },
+        },
+      }),
+    },
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          { provider: "antigravity", status: "ready", enabled: true, models: [{ id: "gemini-4-neon", isDefault: true }] },
+          { provider: "claude", status: "ready", enabled: true, models: [{ id: "claude-opus-5-6", isDefault: true }] },
+          { provider: "deepseek", status: "ready", enabled: true, models: [{ id: "deepseek-flash", isDefault: true }] },
+        ],
+      }),
+      ...(options.usage !== undefined ? { listUsage: async () => options.usage } : {}),
+    },
+  };
+  return { ...base, api, created };
+}
+
+test("a replacement limit returns straight to the original instead of creating a redundant hop-2", async () => {
+  const path = join(dir, "direct-return-hop2.json");
+  await writeJobs(
+    [
+      handoffJob({
+        sentAt: new Date(Date.now() - 2 * 3_600_000).toISOString(),
+        returnRetryAt: new Date(Date.now() - 60_000).toISOString(),
+      }),
+    ],
+    path,
+  );
+  const { api, sent, created } = directReturnApi({
+    "agent-a": { provider: "claude", title: "Main task", status: "idle" },
+    "agent-b": { provider: "antigravity", title: "Main task → antigravity", status: "idle" },
+  });
+  const engine = engineAt(
+    path,
+    settings({
+      autoSwitch: true,
+      maxHops: 2,
+      fallbackChain: "antigravity, claude, deepseek",
+      reclaimAfterReset: true,
+    }),
+  );
+
+  await engine.onTurnAfter(api, replacementLimitEvent());
+
+  assert.equal(created.length, 0, "no redundant hop-2 agent created");
+  assert.deepEqual(sent.map((row) => row.agentId), ["agent-a"]);
+  assert.match(sent[0].text, /antigravity/);
+  const stored = await readJobs(path);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].agentId, "agent-a");
+  assert.equal(stored[0].kind, "handoff");
+  assert.ok(stored[0].returnedAt);
+  assert.equal(stored[0].returnRetryAt, null);
+});
+
+test("a replacement limit returns straight to the original even when maxHops is 1", async () => {
+  const path = join(dir, "direct-return-max-hops-1.json");
+  await writeJobs([handoffJob()], path);
+  const { api, sent, created } = directReturnApi({
+    "agent-a": { provider: "claude", title: "Main task", status: "idle" },
+    "agent-b": { provider: "antigravity", title: "Main task → antigravity", status: "idle" },
+  });
+  const engine = engineAt(
+    path,
+    settings({
+      autoSwitch: true,
+      maxHops: 1,
+      fallbackChain: "antigravity, claude, deepseek",
+      reclaimAfterReset: true,
+    }),
+  );
+
+  await engine.onTurnAfter(api, replacementLimitEvent());
+
+  assert.equal(created.length, 0);
+  assert.deepEqual(sent.map((row) => row.agentId), ["agent-a"]);
+  const stored = await readJobs(path);
+  assert.equal(stored.some((row) => row.agentId === "agent-b" && row.kind === "resume"), false);
+  assert.ok(stored.find((row) => row.agentId === "agent-a")?.returnedAt);
+});
+
+test("a replacement limit falls through to hop-2 when direct return is ineligible or blocked", async () => {
+  const cases: Array<{
+    name: string;
+    jobOver?: Partial<Job>;
+    accounts?: Record<string, { resetAt: string; updatedAt: string }>;
+    settingOver?: Partial<Settings>;
+    sourceOver?: Partial<AgentState>;
+    usage?: unknown;
+    expectStopped?: boolean;
+  }> = [
+    {
+      name: "returnRetryAt in future",
+      jobOver: { returnedAt: new Date(Date.now() - 60_000).toISOString(), returnRetryAt: new Date(Date.now() + 3_600_000).toISOString() },
+    },
+    {
+      name: "original account still cooling",
+      accounts: { claude: { resetAt: new Date(Date.now() + 3_600_000).toISOString(), updatedAt: new Date().toISOString() } },
+    },
+    {
+      name: "usage reports original spent",
+      usage: {
+        fetchedAt: new Date().toISOString(),
+        providers: [{ providerId: "claude", status: "available", windows: [{ id: "5h", label: "5h", remainingPct: 0, resetsAt: new Date(Date.now() + 3_600_000).toISOString() }] }],
+      },
+    },
+    {
+      name: "reclaimAfterReset is false",
+      settingOver: { reclaimAfterReset: false },
+    },
+    {
+      name: "original was used by the user since handoff",
+      jobOver: { sentAt: new Date(Date.now() - 3_600_000).toISOString() },
+      sourceOver: {
+        lastUserMessageAt: new Date(Date.now() - 1_800_000).toISOString(),
+        entries: [entry({ type: "user_message", text: "I took this back over." })],
+      },
+      expectStopped: true,
+    },
+  ];
+
+  for (const item of cases) {
+    const path = join(dir, `direct-fallthrough-${item.name.replaceAll(" ", "-")}.json`);
+    await writeJobs([handoffJob(item.jobOver)], path);
+    if (item.accounts) await writeAccounts(item.accounts, `${path}.accounts`);
+    const { api, sent, created } = directReturnApi(
+      {
+        "agent-a": { provider: "claude", title: "Main task", status: "idle", ...item.sourceOver },
+        "agent-b": { provider: "antigravity", title: "Main task → antigravity", status: "idle" },
+      },
+      { usage: item.usage },
+    );
+    const engine = engineAt(
+      path,
+      settings({
+        autoSwitch: true,
+        maxHops: 2,
+        fallbackChain: "antigravity, claude, deepseek",
+        reclaimAfterReset: true,
+        ...item.settingOver,
+      }),
+    );
+
+    await engine.onTurnAfter(api, replacementLimitEvent());
+
+    assert.equal(sent.length, 0, `${item.name}: should not return to original`);
+    assert.equal(created.length, 1, `${item.name}: should fall through to hop-2`);
+    if (item.expectStopped) {
+      const root = (await readJobs(path)).find((row) => row.agentId === "agent-a");
+      assert.ok(root?.returnStoppedAt, `${item.name}: should stop auto-return on RETURN_SOURCE_USED`);
+    }
+  }
+});

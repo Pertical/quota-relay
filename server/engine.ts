@@ -532,14 +532,22 @@ export function createEngine(
     if (state.jobs) return state.jobs;
     loadedJobs ??= readJobs(store?.jobs);
     const loaded = await loadedJobs;
-    state.jobs ??= pruneJobs(loaded);
+    if (!state.jobs) {
+      const pruned = pruneJobs(loaded);
+      state.jobs = pruned;
+      if (pruned.length !== loaded.length) dirty = true;
+    }
     return state.jobs;
   };
   const accounts = async (): Promise<Accounts> => {
     if (state.accounts) return state.accounts;
     loadedAccounts ??= readAccounts(store?.accounts);
     const loaded = await loadedAccounts;
-    state.accounts ??= pruneAccounts(loaded, new Date());
+    if (!state.accounts) {
+      const pruned = pruneAccounts(loaded, new Date());
+      state.accounts = pruned;
+      if (pruned !== loaded) accountsDirty = true;
+    }
     return state.accounts;
   };
   // The file is read once, but the daemon can run for days: entries leave memory as they age, not
@@ -1337,6 +1345,76 @@ export function createEngine(
   }
 
   /**
+   * When a replacement hits a subscription limit and the root original session already has quota
+   * back, return straight to the original instead of spawning a redundant hop-2 agent (or waiting
+   * out the replacement's cooldown). Returns true only when the return prompt was sent.
+   */
+  async function directReturnOnReplacementLimit(
+    api: EngineApi,
+    agentId: string,
+    settings: Settings,
+    now: Date,
+  ): Promise<boolean> {
+    const current = await jobs();
+    const root = current.find(
+      (entry) =>
+        entry.kind === "handoff" &&
+        entry.status === "sent" &&
+        entry.handoffAgentId !== null &&
+        !entry.returnStoppedAt &&
+        !entry.reviewedAt &&
+        (entry.returnedAt === null || Boolean(entry.returnRetryAt)) &&
+        !isIntermediateHandoff(entry, current) &&
+        replacementChain(entry, current).at(-1) === agentId,
+    );
+    if (!root) return false;
+
+    if (coolingUntil(await accounts(), root.provider, now)) {
+      await reconcileCoolingAccounts(api, now, { maxAgeMs: 15_000, timeoutMs: 3_000 });
+    }
+    const liveRoot = (await jobs()).find(
+      (entry) => entry.agentId === root.agentId && entry.kind === "handoff",
+    );
+    if (
+      !liveRoot ||
+      liveRoot.returnStoppedAt ||
+      liveRoot.reviewedAt ||
+      (liveRoot.returnedAt !== null && !liveRoot.returnRetryAt)
+    ) {
+      return false;
+    }
+    if (liveRoot.returnRetryAt && Date.parse(liveRoot.returnRetryAt) > now.getTime()) return false;
+    if (coolingUntil(await accounts(), liveRoot.provider, now)) return false;
+
+    if (api.providers?.listUsage) {
+      const usage = await usageSnapshot(api, { maxAgeMs: 60_000, timeoutMs: 3_000 });
+      if (usage) {
+        const hostProviders = await hostProvidersFor(api, usage, [liveRoot.provider]);
+        if (
+          targetHeadroom(
+            usage,
+            { provider: liveRoot.provider, model: liveRoot.model ?? null },
+            { hostProviders, now },
+          ).state === "spent"
+        ) {
+          return false;
+        }
+      }
+    }
+
+    const returned = await sendReturn(api, liveRoot, settings, now);
+    if (returned.ok) return true;
+    if (returned.error === RETURN_SOURCE_USED) {
+      await stopAutomaticReturns(liveRoot.agentId, "the original session was used since the handoff", now);
+    } else if (returned.error === RETURN_SOURCE_UNKNOWN) {
+      await deferAutomaticReturn(liveRoot, now);
+    } else if (returned.error === RETURN_SOURCE_GONE) {
+      await dropRows(liveRoot.agentId, (entry) => entry.kind === "handoff");
+    }
+    return false;
+  }
+
+  /**
    * Sends the original session back to its task after the account has quota again. The original
    * gets a brief about the replacement's work; its next completed turn archives the chain. A
    * refusal is not an error to the user: the tick retries until the account and agents are ready.
@@ -1381,7 +1459,7 @@ export function createEngine(
 
     let source: AgentRefresh | null = null;
     try {
-      source = await api.agents.ref(job.agentId).refresh();
+      source = await withTimeout(api.agents.ref(job.agentId).refresh(), TITLE_LOOKUP_MS, "refresh");
     } catch (error) {
       console.error(`[quota-relay] could not refresh the source ${job.agentId}`, codeOf(error));
       return { ok: false, error: "Could not read the original agent" };
@@ -2048,6 +2126,9 @@ export function createEngine(
     // A bare 429 clears in minutes: moving the task to another vendor would cost far more than
     // waiting. A sub-agent belongs to its parent, so it is resumed in place, never replaced.
     const transient = !isSubscriptionLimit(notice, failed?.code, reset);
+    if (!transient && settings.reclaimAfterReset && !event.agent.parentAgentId) {
+      if (await directReturnOnReplacementLimit(api, event.agent.id, settings, now)) return;
+    }
     const canMove =
       settings.autoSwitch &&
       parseChain(settings.fallbackChain).length > 0 &&
@@ -2148,15 +2229,17 @@ export function createEngine(
     if (ticking) return;
     ticking = true;
     try {
+      // Load before flushing so expired entries pruned on startup are persisted on the first tick.
+      const schedule = await jobs();
+      const currentAccounts = await accounts();
       if (dirty) await serialize(saveJobs);
       if (accountsDirty) await serialize(persistAccounts);
       // The common case is nothing waiting: answer it from memory, without a settings read.
-      const schedule = await jobs();
       const hasResume = schedule.some((job) => job.kind === "resume" && job.status === "pending");
       // A handoff row always deserves a pass: it may need its durable marker backfilled, even when
       // automatic returns are off and it has no replacement id.
       const hasHandoff = schedule.some((job) => job.kind === "handoff");
-      const hasCooling = Object.keys(await accounts()).length > 0;
+      const hasCooling = Object.keys(currentAccounts).length > 0;
       if (!hasResume && !hasHandoff && !hasCooling) return;
       if (!hasResume && !hasHandoff && hasCooling) {
         await reconcileCoolingAccounts(api, new Date(), { maxAgeMs: 60_000, timeoutMs: 3_000 });

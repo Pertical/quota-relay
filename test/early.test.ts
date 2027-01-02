@@ -467,3 +467,13 @@ test("a Sonnet turn does not clear an Opus cooldown even when its scope is weekl
   );
   assert.ok((await readAccounts(store.accounts)).claude);
 });
+
+test("expired cooldown pruned on load is persisted to disk on the first tick", async () => {
+  const store = stores("prune-on-load");
+  await writeAccounts(
+    { antigravity: { resetAt: ago(60_000), scope: "session", updatedAt: ago(2 * HOUR) } },
+    store.accounts,
+  );
+  await tick(store, { sent: [] });
+  assert.deepEqual(await readAccounts(store.accounts), {});
+});
