@@ -19,7 +19,7 @@ import type { CatalogModel, CatalogProvider } from "../shared/providers";
 import { checkChainRpc, providerCatalogRpc } from "../shared/rpc";
 import { MAX_HOPS_LIMIT, relaySettings, type Settings } from "../shared/settings";
 import { useAutosave } from "./autosave";
-import { useRelayI18n } from "./i18n";
+import { isRtlLocale, useRelayI18n } from "./i18n";
 
 /** The select's value for "no level chosen". Levels are ids such as `high`, so this cannot be one. */
 const DEFAULT_THINKING = "(default)";
@@ -46,7 +46,7 @@ type Chooser = { index: number | null };
 export function RelaySettingsScreen({ theme, host }: PluginSurfaceProps) {
   const { t, locale } = useRelayI18n();
   const hostId = host.id;
-  const rtl = /^ar(?:[-_]|$)/i.test(locale);
+  const rtl = isRtlLocale(locale);
   const writingDirection = rtl ? ("rtl" as const) : ("ltr" as const);
   const settings = useSettings(relaySettings);
   const checkChain = useRpc(checkChainRpc);

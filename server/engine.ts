@@ -5,7 +5,7 @@ import { recentHistory, type HistoryEntry } from "../shared/history";
 import { isConnectionFailure } from "../shared/connection";
 import { coversWholeAccount, isLimitNotice, isStructuredLimit, isSubscriptionLimit, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
 import { rankTargets, reportFor, targetHeadroom } from "../shared/headroom";
-import { isMultiMeterProvider, separateQuota, sharesQuota } from "../shared/early";
+import { separateQuota, sharesQuota } from "../shared/early";
 import { parseUsage, reconcileAccountsWithUsage, type UsageInfo } from "../shared/usage";
 import { DEFAULT_PROMPT, RECONNECT_PROMPT, relaySettings, type Settings } from "../shared/settings";
 import { pruneJobs, readJobs, writeJobs, type Job } from "./jobs";
@@ -1146,7 +1146,6 @@ export function createEngine(
       const current = await accounts();
       const cooldown = current[provider];
       if (!cooldown || separateQuota(provider, cooldown.model, model)) return;
-      if (cooldown.model && !model && isMultiMeterProvider(provider)) return;
       if (cooldown.model && !sharesQuota(provider, cooldown.model, model)) return;
       if (turn.startedAt !== null && !startedAfter(cooldown.updatedAt)) return;
       const next = dropAccount(current, provider);
@@ -1200,7 +1199,7 @@ export function createEngine(
     for (const id of chain) {
       let refreshed: AgentRefresh | null = null;
       try {
-        refreshed = await api.agents.ref(id).refresh();
+        refreshed = await withTimeout(api.agents.ref(id).refresh(), TITLE_LOOKUP_MS, "refresh");
       } catch (error) {
         console.error(`[quota-relay] could not check replacement ${id}`, codeOf(error));
         return false;
@@ -1221,7 +1220,7 @@ export function createEngine(
 
   /** Drops a handoff whose replacements are all archived and clears the source's durable marker. */
   async function releaseDeadHandoff(api: EngineApi, job: Job): Promise<void> {
-    await dropRows(job.agentId, () => true);
+    await dropRows(job.agentId, (entry) => entry.kind === "handoff");
     await api.agents.ref(job.agentId).setMetadata?.({ [HANDED_OFF_KEY]: null }).catch(() => undefined);
     marked.delete(job.agentId);
     console.error(`[quota-relay] replacement for ${job.agentId} is archived; unlocked the source`);
@@ -1428,7 +1427,7 @@ export function createEngine(
     for (const id of chain) {
       let refreshed: AgentRefresh | null = null;
       try {
-        refreshed = await api.agents.ref(id).refresh();
+        refreshed = await withTimeout(api.agents.ref(id).refresh(), TITLE_LOOKUP_MS, "refresh");
       } catch (error) {
         console.error(`[quota-relay] could not refresh the replacement ${id}`, codeOf(error));
         return { ok: false, error: "Could not read the replacement" };
@@ -1580,7 +1579,7 @@ export function createEngine(
     for (const id of chain) {
       let refreshed: AgentRefresh | null = null;
       try {
-        refreshed = await api.agents.ref(id).refresh();
+        refreshed = await withTimeout(api.agents.ref(id).refresh(), TITLE_LOOKUP_MS, "refresh");
       } catch (error) {
         console.error(`[quota-relay] could not refresh the replacement ${id}`, codeOf(error));
         return false;
@@ -2081,7 +2080,7 @@ export function createEngine(
       // source would then become resumable beside the replacement, and its next limit would hand
       // the same task off a second time.
       if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff" && !entry.reviewedAt)) return;
-      const prior = current.find((job) => job.agentId === event.agent.id);
+      const prior = current.find((job) => job.agentId === event.agent.id && job.kind === "resume");
       // A limit already waiting for its reset outranks a dropped connection: replacing it would
       // send into the limit within minutes.
       if (stop.cause === "connection" && prior?.kind === "resume" && prior.status === "pending" && !prior.cause) return;

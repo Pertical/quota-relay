@@ -1228,3 +1228,85 @@ test("a stale pending handoff claim from a crash is reaped by the tick", async (
   assert.deepEqual(await readJobs(path), []);
   assert.equal(sent.length, 0);
 });
+
+test("resumeNow preserves a pending resume row sitting beside a dead handoff row", async () => {
+  const path = join(dir, "dead-handoff-keeps-resume.json");
+  await writeJobs(
+    [
+      handoffJob(),
+      resumeJob({ dueAt: new Date(Date.now() + 3_600_000).toISOString() }),
+    ],
+    path,
+  );
+  const { api, sent, metadata } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", archivedAt: new Date().toISOString() },
+  });
+
+  const res = await engineAt(path, settings({ reclaimAfterReset: false })).resumeNow(api, "agent-a");
+
+  assert.deepEqual(res, { ok: true, error: null });
+  assert.equal(sent.length, 1);
+  assert.ok(metadata.some((row) => row.agentId === "agent-a" && row.patch[HANDED_OFF_KEY] === null));
+  const stored = await readJobs(path);
+  assert.equal(stored.length, 1);
+  assert.equal(stored[0].kind, "resume");
+  assert.equal(stored[0].status, "sent");
+});
+
+test("a new limit after a reviewed handoff starts at 0 attempts instead of reusing the handoff attempt", async () => {
+  const path = join(dir, "reviewed-handoff-attempts.json");
+  const now = new Date().toISOString();
+  await writeJobs(
+    [
+      handoffJob({
+        status: "sent",
+        sentAt: now,
+        attempts: 1,
+        returnedAt: now,
+        reviewedAt: now,
+      }),
+    ],
+    path,
+  );
+  const { api } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "running" },
+  });
+
+  await engineAt(path, settings({ autoSwitch: false, fallbackChain: "" })).onTurnAfter(api, {
+    agent: { id: "agent-a", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-after-review",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+  assert.equal(stored.attempts, 0);
+});
+
+test("a timed-out replacement refresh in replacementChainDead keeps the handoff row safely", async () => {
+  const path = join(dir, "dead-check-timeout.json");
+  await writeJobs([handoffJob()], path);
+  const base = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const api: EngineApi = {
+    agents: {
+      ref: (id) => ({
+        ...base.api.agents.ref(id),
+        refresh: () =>
+          id === "agent-b"
+            ? new Promise<never>(() => {}) // never resolves; bounded by TITLE_LOOKUP_MS
+            : base.api.agents.ref(id).refresh(),
+      }),
+    },
+  };
+
+  await engineAt(path, settings({ reclaimAfterReset: false })).tick(api);
+
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "handoff");
+  assert.equal(stored.handoffAgentId, "agent-b");
+});
