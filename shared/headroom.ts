@@ -1,4 +1,5 @@
 import { targetSelector, type FallbackTarget } from "./handoff";
+import { modelFamilyNames } from "./limit";
 import type { UsageInfo, UsageWindowInfo } from "./usage";
 
 /** What Paseo's usage data says about running one provider and model right now. */
@@ -16,25 +17,41 @@ const UNKNOWN: Headroom = { state: "unknown", remainingPct: null };
 
 /** Windows for something other than agent turns: another product, inline completions, code review. */
 const OTHER_PRODUCT = /_surface_|completions|code[-_ ]?review/i;
-/** Names that tie a window to one model line, then to one vendor's models. The narrower name wins. */
-const MODEL_NAMES = /opus|sonnet|haiku|fable|spark|flash/gi;
+/** True for windows that meter another product rather than agent turns. */
+export function isOtherProductWindow(window: UsageWindowInfo): boolean {
+  return OTHER_PRODUCT.test(`${window.id} ${window.label}`);
+}
+/** Names that tie a window to one vendor's models when no model family is named. */
 const VENDOR_NAMES = /gemini|claude|gpt|deepseek|grok|llama|qwen|kimi|glm|mistral/gi;
 
 /** The models a window is limited to, or none when it covers the whole account. */
 function windowNames(window: UsageWindowInfo): string[] {
   const text = `${window.id} ${window.label}`;
-  const names = text.match(MODEL_NAMES) ?? text.match(VENDOR_NAMES) ?? [];
-  return names.map((name) => name.toLowerCase());
+  const families = modelFamilyNames(text);
+  if (families.length > 0) return families;
+  return (text.match(VENDOR_NAMES) ?? []).map((name) => name.toLowerCase());
 }
 
-/** What is left in a window, counting one whose reset has passed since the report as refilled. */
-function leftIn(window: UsageWindowInfo, now: Date): number | null {
-  if (window.remainingPct === null || window.remainingPct >= MIN_HEADROOM_PCT) return window.remainingPct;
+/** What is left in a window, optionally counting one whose reset has passed as refilled. */
+function leftIn(window: UsageWindowInfo, now: Date, assumeResetElapsed = true): number | null {
+  if (!assumeResetElapsed || window.remainingPct === null || window.remainingPct >= MIN_HEADROOM_PCT) {
+    return window.remainingPct;
+  }
   const reset = window.resetsAt ? Date.parse(window.resetsAt) : Number.NaN;
   return Number.isFinite(reset) && reset <= now.getTime() ? 100 : window.remainingPct;
 }
 
-function reportHeadroom(info: UsageInfo, target: FallbackTarget, now: Date): Headroom {
+/** False for a window that meters only other models. Without a model, every window may apply. */
+export function windowApplies(window: UsageWindowInfo, provider: string, model: string | null | undefined): boolean {
+  if (!model) return true;
+  const names = windowNames(window);
+  const selector = `${provider}/${model}`.toLowerCase();
+  return names.length === 0 || names.some((name) => selector.includes(name));
+}
+
+function reportHeadroom(info: UsageInfo, target: FallbackTarget, now: Date, assumeResetElapsed = true): Headroom {
+  // A failed report may still carry figures, but not current ones.
+  if (info.status && info.status !== "available") return UNKNOWN;
   const windows: UsageWindowInfo[] =
     info.windows && info.windows.length > 0
       ? info.windows
@@ -46,8 +63,8 @@ function reportHeadroom(info: UsageInfo, target: FallbackTarget, now: Date): Hea
   let tightest: number | null = null;
   let undecided = false;
   for (const window of windows) {
-    if (OTHER_PRODUCT.test(`${window.id} ${window.label}`)) continue;
-    const left = leftIn(window, now);
+    if (isOtherProductWindow(window)) continue;
+    const left = leftIn(window, now, assumeResetElapsed);
     if (left === null) continue;
     const names = windowNames(window);
     if (names.length > 0 && !names.some((name) => selector.includes(name))) {
@@ -72,7 +89,7 @@ function reportHeadroom(info: UsageInfo, target: FallbackTarget, now: Date): Hea
  * provider has a longer id (`deepseek-harness-native`). That report is used only when no provider on
  * this host owns the shorter id: with both `claude` and `claude-work`, `claude` is another account.
  */
-function reportFor(
+export function reportFor(
   usage: Map<string, UsageInfo>,
   provider: string,
   hostProviders: ReadonlySet<string> | null,
@@ -88,13 +105,15 @@ function reportFor(
 export function targetHeadroom(
   usage: Map<string, UsageInfo>,
   target: FallbackTarget,
-  options: { hostProviders?: ReadonlySet<string> | null; now?: Date } = {},
+  options: { hostProviders?: ReadonlySet<string> | null; now?: Date; assumeResetElapsed?: boolean } = {},
 ): Headroom {
   const info = reportFor(usage, target.provider, options.hostProviders ?? null);
   if (!info) return UNKNOWN;
   // Paseo reports several logins of one provider under the same id, without saying which one an
   // agent would use. Only an answer they all share is an answer.
-  const verdicts = [info, ...(info.others ?? [])].map((report) => reportHeadroom(report, target, options.now ?? new Date()));
+  const verdicts = [info, ...(info.others ?? [])].map((report) =>
+    reportHeadroom(report, target, options.now ?? new Date(), options.assumeResetElapsed ?? true),
+  );
   const [first] = verdicts;
   if (verdicts.some((verdict) => verdict.state !== first.state)) return UNKNOWN;
   const known = verdicts.map((verdict) => verdict.remainingPct).filter((left): left is number => left !== null);

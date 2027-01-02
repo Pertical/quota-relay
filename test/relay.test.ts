@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { cancelRpc, checkChainRpc, clearAccountRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc, waitingJobs, type JobView } from "../shared/rpc";
+import { cancelRpc, checkChainRpc, clearAccountRpc, handoffNowRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc, updatesSubscription, waitingJobs, type JobView } from "../shared/rpc";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, test } from "node:test";
 import { createEngine, HANDED_OFF_KEY, REQUESTS_KEY, type EngineApi, type Settings, type TurnEvent } from "../server/engine";
-import { readJobs, writeJobs, type Job } from "../server/jobs";
+import { pruneJobs, readJobs, SENT_RETENTION_MS, writeJobs, type Job } from "../server/jobs";
 import { checkChain, parseChain } from "../shared/handoff";
 import { isSubscriptionLimit } from "../shared/limit";
 import { DEFAULT_PROMPT } from "../shared/settings";
@@ -201,7 +201,7 @@ test("chain entries are checked against the daemon's providers", () => {
 test("every RPC name is valid for Paseo (lowercase, digits, dot, dash, underscore)", () => {
   // Paseo's SDK rejects a contract whose name contains an uppercase letter at load time, which
   // takes the whole plugin down. This is cheaper than discovering it from a failed load.
-  for (const contract of [listRpc, cancelRpc, resumeNowRpc, returnNowRpc, clearAccountRpc, checkChainRpc, providerCatalogRpc]) {
+  for (const contract of [listRpc, cancelRpc, resumeNowRpc, returnNowRpc, handoffNowRpc, clearAccountRpc, checkChainRpc, providerCatalogRpc, updatesSubscription]) {
     assert.match(contract.name, /^[a-z][a-z0-9._-]*$/, contract.name);
   }
 });
@@ -622,4 +622,411 @@ test("dismissing an in-flight handoff does not leave a durable marker with no re
 
   assert.deepEqual(await readJobs(path), []);
   assert.deepEqual(metadata, []);
+});
+
+test("an archived replacement unlocks the original session for future stops", async () => {
+  const path = join(dir, "archived-replacement-unlocks.json");
+  const created: string[] = [];
+  const metadata: Array<{ agentId: string; patch: Record<string, unknown> }> = [];
+  let archivedAt: string | null = null;
+  const api: EngineApi = {
+    agents: {
+      ref: (agentId) => ({
+        refresh: async () =>
+          agentId === "agent-old"
+            ? { agent: { status: "idle", lastUserMessageAt: null, archivedAt } }
+            : { agent: { status: "idle", lastUserMessageAt: null } },
+        send: async () => {},
+        setMetadata: async (patch) => {
+          metadata.push({ agentId, patch });
+        },
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Keep going" })] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts) => {
+            created.push(opts.config.provider);
+            return { id: "agent-new" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+  const event: TurnEvent = {
+    agent: {
+      id: "agent-1",
+      provider: "claude",
+      title: "Task",
+      workspaceId: "wks",
+      metadata: { [HANDED_OFF_KEY]: "agent-old" },
+    },
+    turnId: "turn-after",
+    outcome: LIMIT,
+  };
+
+  // Still active: source stays blocked.
+  await engine.onTurnAfter(api, event);
+  assert.equal(created.length, 0);
+  assert.deepEqual(metadata, []);
+
+  // Once the replacement is explicitly archived, the marker clears and the stop is relayed.
+  archivedAt = new Date().toISOString();
+  await engine.onTurnAfter(api, event);
+  assert.deepEqual(created, ["codex"]);
+  assert.deepEqual(metadata[0], { agentId: "agent-1", patch: { [HANDED_OFF_KEY]: null } });
+  assert.deepEqual(metadata[1], { agentId: "agent-1", patch: { [HANDED_OFF_KEY]: "agent-new" } });
+});
+
+test("handoff falls through to the next eligible target when creating the first fails", async () => {
+  const path = join(dir, "handoff-fallthrough.json");
+  const attempts: Array<{ provider: string; idempotencyKey?: string }> = [];
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Keep going" })] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts) => {
+            attempts.push({ provider: opts.config.provider, idempotencyKey: opts.idempotencyKey });
+            if (opts.config.provider === "codex/gpt-5") throw new Error("provider failed");
+            return { id: "agent-backup" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(
+    async () => ({ ...settings, fallbackChain: "codex/gpt-5, copilot/auto" }),
+    { jobs: path, accounts: `${path}.a`, history: `${path}.h` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-ft",
+    outcome: LIMIT,
+  });
+
+  assert.deepEqual(attempts, [
+    { provider: "codex/gpt-5", idempotencyKey: "quota-relay:agent-1:turn-ft" },
+    { provider: "copilot/auto", idempotencyKey: "quota-relay:agent-1:turn-ft:copilot/auto" },
+  ]);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "handoff");
+  assert.equal(stored.handoffAgentId, "agent-backup");
+  assert.equal(stored.handoffTarget, "copilot/auto");
+});
+
+test("handoffNow works manually with explicit target, auto-discovery, and guards", async () => {
+  const path = join(dir, "handoff-now.json");
+  const created: Array<{ provider: string; prompt: string }> = [];
+  let status = "idle";
+  let parentAgentId: string | null = null;
+  const api: EngineApi = {
+    agents: {
+      list: async () => ({
+        entries: [{ agent: { id: "agent-1", title: "Task", workspaceId: "wks-live" }, project: { projectName: "own" } }],
+      }),
+      ref: () => ({
+        refresh: async () => ({
+          agent: {
+            provider: "claude",
+            title: "Task",
+            workspaceId: "wks-1",
+            status,
+            parentAgentId,
+            metadata: {},
+          },
+        }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [entry({ type: "user_message", text: "Migrate auth" })] }) },
+      }),
+    },
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          { provider: "claude", status: "ready", enabled: true, models: [{ id: "claude-opus-5-6", isDefault: true }] },
+          { provider: "codex", status: "ready", enabled: true, models: [{ id: "gpt-6", isDefault: true }] },
+        ],
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts) => {
+            created.push({ provider: opts.config.provider, prompt: opts.prompt });
+            return { id: "agent-manual-new" };
+          },
+        },
+      }),
+    },
+  };
+  const offSettings: Settings = { ...settings, autoSwitch: false, fallbackChain: "" };
+  const engine = createEngine(async () => offSettings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+
+  // Guards: running and sub-agent.
+  status = "running";
+  assert.equal((await engine.handoffNow(api, "agent-1")).ok, false);
+  status = "idle";
+  parentAgentId = "parent-1";
+  assert.equal((await engine.handoffNow(api, "agent-1")).ok, false);
+  parentAgentId = null;
+
+  // Auto-discovery with autoSwitch off and empty fallbackChain.
+  const auto = await engine.handoffNow(api, "agent-1");
+  assert.deepEqual(auto, { ok: true, handoffAgentId: "agent-manual-new", target: "codex/gpt-6", error: null });
+  assert.equal(created[0].provider, "codex/gpt-6");
+  assert.match(created[0].prompt, /which the user handed off to this account\./);
+  assert.match(created[0].prompt, /Migrate auth/);
+
+  // Explicit target works on a separate agent even when autoSwitch is off.
+  const explicitPath = join(dir, "handoff-now-explicit.json");
+  const explicitEngine = createEngine(async () => offSettings, {
+    jobs: explicitPath,
+    accounts: `${explicitPath}.a`,
+    history: `${explicitPath}.h`,
+  });
+  const explicit = await explicitEngine.handoffNow(api, "agent-1", "antigravity/gemini-4-neon");
+  assert.deepEqual(explicit, {
+    ok: true,
+    handoffAgentId: "agent-manual-new",
+    target: "antigravity/gemini-4-neon",
+    error: null,
+  });
+  const listed = await explicitEngine.list(api);
+  assert.equal(listed.jobs[0].workspaceId, "wks-live");
+});
+
+test("automatic limit with autoSwitch on and empty fallbackChain does not auto-discover providers", async () => {
+  const path = join(dir, "no-auto-discover.json");
+  let created = 0;
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    providers: {
+      snapshot: async () => ({
+        entries: [
+          { provider: "claude", status: "ready", enabled: true, models: [{ id: "claude-opus-5-6", isDefault: true }] },
+          { provider: "codex", status: "ready", enabled: true, models: [{ id: "gpt-6", isDefault: true }] },
+        ],
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            created += 1;
+            return { id: "should-not-exist" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => ({ ...settings, autoSwitch: true, fallbackChain: "" }), {
+    jobs: path,
+    accounts: `${path}.a`,
+    history: `${path}.h`,
+  });
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-no-discover",
+    outcome: LIMIT,
+  });
+  assert.equal(created, 0);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.kind, "resume");
+});
+
+test("failed handoff restores prior sent attempts and pending resume rows", async () => {
+  const path = join(dir, "restore-prior.json");
+  await writeJobs(
+    [
+      resumeRow({
+        status: "sent",
+        sentAt: new Date(Date.now() - 60_000).toISOString(),
+        attempts: 3,
+      }),
+    ],
+    path,
+  );
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => {
+            throw new Error("create failed");
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-restore",
+    outcome: LIMIT,
+  });
+  // Because attempts === 3 was restored, scheduleResume gives up instead of looping forever.
+  assert.deepEqual(await readJobs(path), []);
+
+  // Failed manual handoff also preserves an existing pending resume row.
+  const manualPath = join(dir, "restore-manual.json");
+  const pending = resumeRow({ agentId: "agent-m", dueAt: new Date(Date.now() + 3_600_000).toISOString(), attempts: 1 });
+  await writeJobs([pending], manualPath);
+  const manualEngine = createEngine(async () => settings, {
+    jobs: manualPath,
+    accounts: `${manualPath}.a`,
+    history: `${manualPath}.h`,
+  });
+  const res = await manualEngine.handoffNow(api, "agent-m", "codex/gpt-6");
+  assert.equal(res.ok, false);
+  const [kept] = await readJobs(manualPath);
+  assert.equal(kept.kind, "resume");
+  assert.equal(kept.attempts, 1);
+});
+
+test("manual handoff without cooling sets handoffReason manual and disables auto-return; rejects label sub-agents", async () => {
+  const path = join(dir, "manual-no-return.json");
+  let labels: Record<string, string> = { "paseo.parent-agent-id": "parent-9" };
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({
+          agent: { provider: "claude", title: "Task", workspaceId: "wks-1", status: "idle", labels, metadata: {} },
+        }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async () => ({ id: "rep-manual" }),
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => ({ ...settings, reclaimAfterReset: true }), {
+    jobs: path,
+    accounts: `${path}.a`,
+    history: `${path}.h`,
+  });
+  const sub = await engine.handoffNow(api, "agent-sub", "codex/gpt-6");
+  assert.equal(sub.ok, false);
+  assert.match(sub.error ?? "", /Sub-agents/);
+
+  labels = {};
+  const ok = await engine.handoffNow(api, "agent-1", "codex/gpt-6");
+  assert.equal(ok.ok, true);
+  const [stored] = await readJobs(path);
+  assert.equal(stored.handoffReason, "manual");
+  assert.equal(stored.returnRetryAt, null);
+  assert.ok(stored.returnStoppedAt);
+});
+
+test("handoff and return briefs never leak [System Error] echoes as lastAssistant", async () => {
+  const path = join(dir, "no-system-error-leak.json");
+  const prompts: string[] = [];
+  const api: EngineApi = {
+    agents: {
+      ref: (id) => ({
+        refresh: async () => ({
+          agent: { provider: id === "agent-1" ? "claude" : "codex", title: "Task", workspaceId: "wks", status: "idle", metadata: {} },
+        }),
+        send: async (text) => void prompts.push(text),
+        timeline: {
+          refetch: async () => ({
+            entries: [
+              entry({ type: "assistant_message", text: "Completed step 1 cleanly." }),
+              entry({ type: "assistant_message", text: "[System Error] secret trace detail" }),
+            ],
+          }),
+        },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts) => {
+            prompts.push(opts.prompt);
+            return { id: "agent-new" };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => ({ ...settings, handoffIncludeLastMessage: true }), {
+    jobs: path,
+    accounts: `${path}.a`,
+    history: `${path}.h`,
+  });
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-1",
+    outcome: LIMIT,
+  });
+  assert.match(prompts[0], /Completed step 1 cleanly\./);
+  assert.doesNotMatch(prompts[0], /\[System Error\]/);
+
+  await engine.clearAccount("claude");
+  const returned = await engine.returnNow(api, "agent-1");
+  assert.equal(returned.ok, true);
+  assert.match(prompts[1], /Completed step 1 cleanly\./);
+  assert.doesNotMatch(prompts[1], /\[System Error\]/);
+});
+
+test("pending confirm rows clear on a clean completed turn and expire after 24h in pruneJobs", async () => {
+  const path = join(dir, "confirm-clear.json");
+  await writeJobs(
+    [
+      resumeRow({
+        kind: "confirm",
+        dueAt: new Date(Date.now() + 3_600_000).toISOString(),
+      }),
+    ],
+    path,
+  );
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: null } }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [entry({ type: "assistant_message", text: "All tests pass." })] }) },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings, { jobs: path, accounts: `${path}.a`, history: `${path}.h` });
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-1", provider: "claude", title: "Task", workspaceId: "wks", metadata: {} },
+    turnId: "turn-1",
+    outcome: { kind: "completed" },
+  });
+  assert.deepEqual(await readJobs(path), []);
+
+  const now = new Date("2027-01-03T00:00:00.000Z");
+  const oldConfirm = resumeRow({ kind: "confirm", dueAt: new Date(now.getTime() - SENT_RETENTION_MS - 1_000).toISOString() });
+  const freshConfirm = resumeRow({ agentId: "agent-2", kind: "confirm", dueAt: new Date(now.getTime() - 60_000).toISOString() });
+  assert.deepEqual(
+    pruneJobs([oldConfirm, freshConfirm], now).map((job) => job.agentId),
+    ["agent-2"],
+  );
 });

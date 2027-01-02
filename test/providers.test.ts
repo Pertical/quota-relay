@@ -17,6 +17,11 @@ test("the catalog exposes models and marks spent providers", () => {
         label: "Claude",
         status: "ready",
         enabled: true,
+        modes: [
+          { id: "default", label: "Always Ask" },
+          { id: "bypassPermissions", label: "Bypass" },
+        ],
+        defaultModeId: "default",
         models: [
           { id: "opus", label: "Opus", isDefault: true },
           { id: "hidden", label: "Hidden", isSelectable: false },
@@ -39,10 +44,15 @@ test("the catalog exposes models and marks spent providers", () => {
   assert.equal(claude.remainingPct, 0);
   assert.deepEqual(claude.models.map((model) => model.id), ["opus"], "unselectable models are dropped");
   assert.equal(claude.models[0]?.isDefault, true);
+  assert.deepEqual(claude.modes, [
+    { id: "default", label: "Always Ask", isDefault: true },
+    { id: "bypassPermissions", label: "Bypass", isDefault: false },
+  ]);
 
   const codex = byProvider.get("codex");
   assert.ok(codex);
   assert.equal(codex.spent, false, "a reported window with room is selectable");
+  assert.deepEqual(codex.modes, [], "providers without modes stay usable with an empty mode list");
 
   const relay = byProvider.get("relay");
   assert.ok(relay);

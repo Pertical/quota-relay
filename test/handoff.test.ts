@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { briefRequests, formatChain, handoffPrompt, nextTarget, parseChain, returnPrompt, targetSelector } from "../shared/handoff";
+import { briefRequests, formatChain, handoffPrompt, isTrivialReply, nextTarget, parseChain, returnPrompt, targetSelector } from "../shared/handoff";
 
 test("the chain parses provider and provider/model entries in order", () => {
   assert.deepEqual(parseChain(" codex/gpt-6-astra , deepseek-harness-native ,, "), [
@@ -75,6 +75,17 @@ test("the chain serializes back to the settings form", () => {
   assert.equal(formatChain([]), "");
 });
 
+test("agent modes are stored after the thinking suffix and ignored inside model ids", () => {
+  const chain = "claude [bypassPermissions], codex/gpt-5 (high) [auto], copilot/auto";
+  assert.deepEqual(parseChain(chain), [
+    { provider: "claude", model: null, mode: "bypassPermissions" },
+    { provider: "codex", model: "gpt-5", thinking: "high", mode: "auto" },
+    { provider: "copilot", model: "auto" },
+  ]);
+  assert.equal(formatChain(parseChain(chain)), chain);
+  assert.deepEqual(parseChain("claude/claude-opus-5[1m]"), [{ provider: "claude", model: "claude-opus-5[1m]" }]);
+});
+
 test("the return brief tells the source to review the replacement's work, not redo it", () => {
   const prompt = returnPrompt({
     replacementProvider: "copilot/auto",
@@ -116,4 +127,41 @@ test("the return brief omits the replacement's message by default and clips long
   assert.match(prompt, /another account/);
   assert.doesNotMatch(prompt, /^multiline title/m);
   assert.ok(prompt.length < 2_000);
+});
+
+test("briefRequests skips trivial acknowledgments and keeps the opening goal", () => {
+  assert.equal(isTrivialReply("yes"), true);
+  assert.equal(isTrivialReply("Yes, proceed."), true);
+  assert.equal(isTrivialReply("resume"), true);
+  assert.equal(isTrivialReply("好的！"), true);
+  assert.equal(isTrivialReply("stick with colab or cluster."), false);
+
+  assert.deepEqual(
+    briefRequests(["Build the training pipeline", "resume", "stick with colab or cluster.", "Yes proceed"]),
+    ["Build the training pipeline", "stick with colab or cluster."],
+  );
+  assert.deepEqual(
+    briefRequests(["Goal", "Step 2", "yes", "Step 3", "ok", "Step 4", "proceed"]),
+    ["Goal", "Step 3", "Step 4"],
+  );
+  assert.deepEqual(briefRequests(["yes", "proceed"]), ["yes", "proceed"]);
+
+  const long = ["a".repeat(900), "b".repeat(900), "c".repeat(900)];
+  const kept = briefRequests(long);
+  assert.equal(kept.length, 3);
+  assert.ok(kept.reduce((sum, text) => sum + text.length, 0) <= 2_000);
+});
+
+test("manual handoff prompt uses manual wording while keeping the handoff lead", () => {
+  const prompt = handoffPrompt({
+    sourceAgentId: "a-1",
+    sourceProvider: "claude",
+    note: null,
+    requests: ["Finish the migration"],
+    lastAssistant: null,
+    reason: "manual",
+  });
+  assert.match(prompt, /^You are continuing work started by another agent/);
+  assert.match(prompt, /which the user handed off to this account\./);
+  assert.doesNotMatch(prompt, /hit its usage limit/);
 });

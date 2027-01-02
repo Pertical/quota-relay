@@ -614,6 +614,7 @@ test("a long source title is clipped to Paseo's explicit title limit", async () 
 
   assert.equal(createdTitles.length, 1);
   assert.ok(createdTitles[0].length <= 200);
+  assert.ok(createdTitles[0].endsWith(" → codex"));
   assert.ok(createdTitles[0].length > 0);
 });
 
@@ -833,11 +834,11 @@ test("the waiting list shows the session name Paseo currently displays", async (
       },
       {
         id: "agent-renamed",
-        title: "Generated first line",
-        workspaceName: "New name",
+        title: "Renamed session",
+        workspaceName: "Workspace title",
         projectName: "quota-relay",
       },
-      { id: "agent-fallback", title: "Fallback agent title", projectName: "Reference" },
+      { id: "agent-fallback", title: "   ", workspaceName: "Workspace fallback", projectName: "Reference" },
     ],
   });
   await appendHistory(
@@ -845,7 +846,7 @@ test("the waiting list shows the session name Paseo currently displays", async (
       {
         at: new Date().toISOString(),
         agentId: "agent-untitled",
-        title: "We should plan the spring release, starting with the",
+        title: "Old generated title",
         provider: "claude",
         outcome: "resumed",
         detail: null,
@@ -863,14 +864,18 @@ test("the waiting list shows the session name Paseo currently displays", async (
 
   assert.deepEqual(
     jobs.map((entry) => entry.title),
-    ["Plan the spring release", "New name", "Fallback agent title"],
-    "the workspace name is what Paseo displays; the agent title is only a fallback",
+    ["We should plan the spring release, starting with the", "Renamed session", "Workspace fallback"],
+    "each session uses its own agent title; the workspace name is only a fallback",
   );
   assert.deepEqual(
     jobs.map((entry) => entry.projectName),
     ["Release Planning", "quota-relay", "Reference"],
   );
-  assert.equal(history[0].title, "Plan the spring release", "history follows the live name");
+  assert.equal(
+    history[0].title,
+    "We should plan the spring release, starting with the",
+    "history follows the live agent title",
+  );
   assert.deepEqual(
     (await readJobs(path)).map((entry) => entry.title),
     [null, "Old name", null],
@@ -900,8 +905,8 @@ test("a resume records the session name Paseo shows", async () => {
   await writeJobs([job({ title: null })], path);
   const sent: string[] = [];
   const api = fakeApi({
-    snapshot: { status: "idle", lastUserMessageAt: null, title: "Generated first line" },
-    project: { workspaceName: "Plan the spring release" },
+    snapshot: { status: "idle", lastUserMessageAt: null, title: "Own session title" },
+    project: { workspaceName: "Shared workspace name" },
     sent,
   });
   const engine = createEngine(async () => settings(), {
@@ -913,8 +918,28 @@ test("a resume records the session name Paseo shows", async () => {
   await engine.tick(api);
 
   assert.equal(sent.length, 1);
-  assert.equal((await readJobs(path))[0].title, "Plan the spring release");
-  assert.equal((await engine.list()).history[0].title, "Plan the spring release");
+  assert.equal((await readJobs(path))[0].title, "Own session title");
+  assert.equal((await engine.list()).history[0].title, "Own session title");
+
+  const fallbackPath = join(dir, "titles-send-fallback.json");
+  await writeJobs([job({ agentId: "agent-blank", title: null })], fallbackPath);
+  const fallbackSent: string[] = [];
+  const fallbackApi = fakeApi({
+    snapshot: { status: "idle", lastUserMessageAt: null, title: "   " },
+    project: { workspaceName: "Plan the spring release" },
+    sent: fallbackSent,
+  });
+  const fallbackEngine = createEngine(async () => settings(), {
+    jobs: fallbackPath,
+    accounts: `${fallbackPath}.accounts`,
+    history: `${fallbackPath}.history`,
+  });
+
+  await fallbackEngine.tick(fallbackApi);
+
+  assert.equal(fallbackSent.length, 1);
+  assert.equal((await readJobs(fallbackPath))[0].title, "Plan the spring release");
+  assert.equal((await fallbackEngine.list()).history[0].title, "Plan the spring release");
 });
 
 test("history entries leave the list once they are a day old, without a restart", async (t) => {
@@ -1189,6 +1214,40 @@ test("a limit stop that lands while a continue is being sent is still handed off
 
   assert.deepEqual(created, ["codex/gpt-6"]);
   assert.ok((await readJobs(path)).some((row) => row.kind === "handoff"));
+});
+
+test("a limit stop during an in-flight continue counts the attempt toward the cap", async () => {
+  const path = join(dir, "stop-during-send-cap.json");
+  await writeJobs([job({ agentId: "agent-cap", attempts: 2 })], path);
+  let engine!: ReturnType<typeof createEngine>;
+  let hook: Promise<void> | null = null;
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: "2026-11-25T01:00:00.000Z" } }),
+        send: async () => {
+          hook = engine.onTurnAfter(api, {
+            agent: { id: "agent-cap", provider: "claude", title: "T", workspaceId: "wks-1", metadata: {} },
+            turnId: "turn-cap",
+            outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+          });
+          await hook;
+        },
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+  };
+  engine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  await engine.tick(api);
+  await hook;
+
+  assert.deepEqual(await readJobs(path), [], "the third failed send reaches the attempt cap");
+  assert.equal((await readHistory(`${path}.history`))[0]?.outcome, "gave-up");
 });
 
 test("a due resume whose timeline stays unreadable is dropped after an hour, with the reason", async () => {
@@ -1757,4 +1816,207 @@ test("handoff reconciles stale cooldown so a refilled account can be chosen", as
   });
 
   assert.deepEqual(created, ["claude"]);
+});
+
+test("handoffs in a shared workspace keep each original session's title", async () => {
+  const path = join(dir, "shared-workspace-handoff-titles.json");
+  const createdTitles: string[] = [];
+  const sharedWorkspace = "Reproduce chase tag video with Unitree G1";
+  const agentTitles: Record<string, string> = {
+    "agent-exp": "Are there any experiments I should run right now",
+    "agent-ignore": "Ignore the other tasks that the other agents are doing",
+  };
+  let createdCount = 0;
+  const api: EngineApi = {
+    agents: {
+      list: async () => ({
+        entries: Object.entries(agentTitles).map(([id, title]) => ({
+          agent: { id, title },
+          project: { projectName: "own", workspaceName: sharedWorkspace },
+        })),
+      }),
+      ref: (id) => ({
+        refresh: async () => ({
+          agent: { status: "idle", lastUserMessageAt: null, title: agentTitles[id] ?? null },
+          project: { workspaceName: sharedWorkspace },
+        }),
+        send: async () => {},
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+    workspaces: {
+      ref: () => ({
+        agents: {
+          create: async (opts) => {
+            createdTitles.push(opts.title ?? "");
+            createdCount += 1;
+            return { id: `agent-new-${createdCount}` };
+          },
+        },
+      }),
+    },
+  };
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "antigravity" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  for (const [id, title] of Object.entries(agentTitles)) {
+    await engine.onTurnAfter(api, {
+      agent: { id, provider: "claude", title, workspaceId: "wks-shared", metadata: {} },
+      turnId: `turn-${id}`,
+      outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+    });
+  }
+
+  const expectedTitles = [
+    "Are there any experiments I should run right now",
+    "Ignore the other tasks that the other agents are doing",
+  ];
+  assert.deepEqual(
+    createdTitles,
+    expectedTitles.map((title) => `${title} → antigravity`),
+  );
+  assert.deepEqual(
+    (await readJobs(path)).map((entry) => entry.title),
+    expectedTitles,
+  );
+  const history = await readHistory(`${path}.history`);
+  assert.deepEqual(
+    history.map((entry) => entry.title),
+    [...expectedTitles].reverse(),
+  );
+  const listed = await engine.list(api);
+  assert.deepEqual(
+    listed.jobs.map((entry) => entry.title),
+    expectedTitles,
+  );
+  assert.deepEqual(
+    listed.history.map((entry) => entry.title),
+    [...expectedTitles].reverse(),
+  );
+});
+
+test("handoff prefers live agent title over stale event title and falls back to workspace name when untitled", async () => {
+  const path = join(dir, "handoff-title-priority.json");
+  const createdTitles: string[] = [];
+  const api = fakeApi({
+    snapshot: { status: "idle", lastUserMessageAt: null, title: "Live renamed title" },
+    project: { workspaceName: "Workspace name" },
+    createdTitles,
+  });
+  const engine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "codex" }),
+    { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` },
+  );
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-live", provider: "claude", title: "Stale title", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-live",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  assert.deepEqual(createdTitles, ["Live renamed title → codex"]);
+  assert.equal((await readJobs(path))[0].title, "Live renamed title");
+
+  const fallbackPath = join(dir, "handoff-title-fallback.json");
+  const fallbackCreatedTitles: string[] = [];
+  const fallbackApi = fakeApi({
+    snapshot: { status: "idle", lastUserMessageAt: null, title: null },
+    project: { workspaceName: "Workspace fallback" },
+    createdTitles: fallbackCreatedTitles,
+  });
+  const fallbackEngine = createEngine(
+    async () => settings({ autoSwitch: true, fallbackChain: "codex" }),
+    { jobs: fallbackPath, accounts: `${fallbackPath}.accounts`, history: `${fallbackPath}.history` },
+  );
+
+  await fallbackEngine.onTurnAfter(fallbackApi, {
+    agent: { id: "agent-untitled", provider: "claude", title: null, workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-untitled",
+    outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+  });
+
+  assert.deepEqual(fallbackCreatedTitles, ["Workspace fallback → codex"]);
+  assert.equal((await readJobs(fallbackPath))[0].title, "Workspace fallback");
+});
+
+test("returning and reclaiming a handoff refresh a stored workspace title to the live agent title", async () => {
+  const path = join(dir, "return-reclaim-title-refresh.json");
+  const sentAt = new Date(Date.now() - 3_600_000).toISOString();
+  await writeJobs(
+    [
+      job({
+        agentId: "agent-a",
+        provider: "claude",
+        title: "Shared workspace name",
+        kind: "handoff",
+        handoffAgentId: "agent-b",
+        status: "sent",
+        sentAt,
+        dueAt: sentAt,
+        returnRetryAt: new Date(Date.now() - 60_000).toISOString(),
+        returnedAt: null,
+      }),
+    ],
+    path,
+  );
+  const archived: string[] = [];
+  const agentsById: Record<string, { agent: Record<string, unknown>; project: Record<string, unknown> | null }> = {
+    "agent-a": {
+      agent: {
+        provider: "claude",
+        title: "Original session title",
+        status: "idle",
+        lastUserMessageAt: new Date(Date.now() - 7_200_000).toISOString(),
+      },
+      project: { workspaceName: "Shared workspace name" },
+    },
+    "agent-b": {
+      agent: {
+        provider: "codex",
+        title: "Original session title → codex",
+        status: "idle",
+      },
+      project: { workspaceName: "Shared workspace name" },
+    },
+  };
+  const api: EngineApi = {
+    agents: {
+      ref: (id) => ({
+        refresh: async () => agentsById[id] ?? null,
+        send: async () => {},
+        archive: async () => {
+          archived.push(id);
+        },
+        setMetadata: async () => {},
+        timeline: {
+          refetch: async () => ({
+            entries: [entry({ type: "assistant_message", text: "Reviewed the changes." }, "turn-review")],
+          }),
+        },
+      }),
+    },
+  };
+  const engine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  const returned = await engine.returnNow(api, "agent-a");
+  assert.deepEqual(returned, { ok: true, error: null });
+  assert.equal((await readJobs(path))[0].title, "Original session title");
+  assert.equal((await readHistory(`${path}.history`))[0].title, "Original session title");
+
+  await engine.onTurnAfter(api, {
+    agent: { id: "agent-a", provider: "claude", title: "Original session title", workspaceId: "wks-1", metadata: {} },
+    turnId: "turn-review",
+    outcome: { kind: "completed" },
+  });
+
+  assert.deepEqual(archived, ["agent-b"]);
+  const history = await readHistory(`${path}.history`);
+  assert.equal(history[0].outcome, "reclaimed");
+  assert.equal(history[0].title, "Original session title");
 });

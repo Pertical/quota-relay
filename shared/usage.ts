@@ -1,5 +1,6 @@
 import type { AccountState, Accounts } from "./accounts";
-import { MAX_RESET_HORIZON_MS, type LimitScope } from "./limit";
+import { isOtherProductWindow, reportFor, targetHeadroom, windowApplies } from "./headroom";
+import { isModelWindowName, MAX_RESET_HORIZON_MS, type LimitScope } from "./limit";
 
 export interface UsageWindowInfo {
   id: string;
@@ -17,6 +18,8 @@ export interface UsageInfo {
   resetsAt: string | null;
   status?: string | null;
   fetchedAt?: string | null;
+  /** The provider's own report timestamp, when it supplied one (not the list-level oldest time). */
+  ownFetchedAt?: string | null;
   windows?: UsageWindowInfo[];
   /** What is left in each reported balance. */
   balances?: number[];
@@ -52,7 +55,8 @@ export function parseUsage(payload: unknown): Map<string, UsageInfo> {
     if (!id) continue;
 
     const status = typeof provider?.status === "string" ? provider.status : null;
-    const fetchedAt = typeof provider?.fetchedAt === "string" ? provider.fetchedAt : payloadFetchedAt;
+    const ownFetchedAt = typeof provider?.fetchedAt === "string" ? provider.fetchedAt : null;
+    const fetchedAt = ownFetchedAt ?? payloadFetchedAt;
     const rawWindows = Array.isArray(provider?.windows) ? provider.windows.map(record).filter((w): w is Json => w !== null) : [];
     const parsedWindows: UsageWindowInfo[] = rawWindows.map((window) => {
       const value = remainingOf(window);
@@ -85,6 +89,7 @@ export function parseUsage(payload: unknown): Map<string, UsageInfo> {
       resetsAt,
       status,
       fetchedAt,
+      ownFetchedAt,
       windows: parsedWindows,
       balances,
       ...(usage.has(id) ? { others: [...others, prior as UsageInfo] } : {}),
@@ -101,7 +106,7 @@ function remainingOf(window: Json): number {
 }
 
 const isModelWindow = (window: UsageWindowInfo): boolean =>
-  /opus|sonnet|haiku|model/i.test(`${window.id} ${window.label}`);
+  isModelWindowName(`${window.id} ${window.label}`);
 
 function windowMatchesScope(window: UsageWindowInfo, scope: LimitScope): boolean {
   const name = `${window.id} ${window.label}`;
@@ -131,6 +136,7 @@ export function reconcileAccountWithUsage(
   state: AccountState,
   info: UsageInfo | undefined,
   now: Date,
+  provider = "",
 ): "clear" | { resetAt: string } | "keep" {
   if (!info) return "keep";
   if (info.status && info.status !== "available") return "keep";
@@ -146,7 +152,10 @@ export function reconcileAccountWithUsage(
     info.windows && info.windows.length > 0
       ? info.windows
       : [{ id: "", label: "", summary: true, remainingPct: info.remainingPct, resetsAt: info.resetsAt }];
-  const numeric = rawWindows.filter((window) => window.remainingPct !== null);
+  // A window for other models or other products says nothing about the one that ran out.
+  const numeric = rawWindows.filter(
+    (window) => !isOtherProductWindow(window) && window.remainingPct !== null && windowApplies(window, provider, state.model),
+  );
   if (numeric.length === 0) return "keep";
 
   const scope: LimitScope = state.scope ?? "unknown";
@@ -158,7 +167,11 @@ export function reconcileAccountWithUsage(
     const relevant =
       scoped.find((window) => blockingSpent.includes(window)) ??
       (blockingSpent.length === 1 ? blockingSpent[0] : null);
-    if (relevant?.resetsAt) {
+    // Without the model, a window for one vendor's models may not be the one that ran out.
+    const certain =
+      relevant !== null &&
+      (scope === "model" || state.model !== undefined || windowApplies(relevant, provider, "unknown"));
+    if (certain && relevant.resetsAt) {
       const newResetMs = Date.parse(relevant.resetsAt);
       if (
         Number.isFinite(newResetMs) &&
@@ -186,16 +199,42 @@ export function reconcileAccountsWithUsage(
   accounts: Accounts,
   usage: Map<string, UsageInfo>,
   now: Date,
+  hostProviders: ReadonlySet<string> | null = null,
 ): Accounts {
   let changed = false;
   const next: Accounts = {};
-  for (const [provider, state] of Object.entries(accounts)) {
+  for (const [provider, recorded] of Object.entries(accounts)) {
+    let state = recorded;
     const at = Date.parse(state.resetAt);
     if (!Number.isFinite(at) || at <= now.getTime()) {
       changed = true;
       continue;
     }
-    const decision = reconcileAccountWithUsage(state, usage.get(provider), now);
+    // Hosts stamp a usage list with the age of its oldest report, so one account that is rarely
+    // refreshed makes every other look stale. Going from used up to quota left needs no timestamp,
+    // as long as the report actually shows quota left rather than an elapsed cached reset.
+    const { state: quota } = targetHeadroom(
+      usage,
+      { provider, model: state.model ?? null },
+      { hostProviders, now, assumeResetElapsed: false },
+    );
+    const info = reportFor(usage, provider, hostProviders);
+    if (quota === "room" && state.seenSpent) {
+      const ownMs = info?.ownFetchedAt ? Date.parse(info.ownFetchedAt) : Number.NaN;
+      const updatedMs = Date.parse(state.updatedAt);
+      // A provider-stamped report older than this cooldown cannot prove quota came back. A list
+      // timestamp can be old just because another account was rarely refreshed, so only trust an
+      // explicitly stamped provider report for this check.
+      if (!(Number.isFinite(ownMs) && Number.isFinite(updatedMs) && ownMs <= updatedMs)) {
+        changed = true;
+        continue;
+      }
+    }
+    if (quota === "spent" && !state.seenSpent) {
+      changed = true;
+      state = { ...state, seenSpent: true };
+    }
+    const decision = reconcileAccountWithUsage(state, info, now, provider);
     if (decision === "clear") {
       changed = true;
       continue;

@@ -10,6 +10,10 @@ export interface AccountState {
   resetAt: string;
   scope?: LimitScope;
   updatedAt: string;
+  /** The model that ran out, when known: one account can meter its models apart. */
+  model?: string;
+  /** Set once usage data showed this quota used up, so a later reading with quota is a real change. */
+  seenSpent?: boolean;
 }
 
 export type Accounts = Record<string, AccountState>;
@@ -41,13 +45,14 @@ export function recordAccount(
   resetAt: Date | null,
   scope: LimitScope,
   now: Date,
+  model?: string | null,
 ): Accounts {
   if (!resetAt) return accounts;
   // The latest notice is the provider's current word for the account, even when it names an
   // earlier reset than a record already kept: that record may be stale, mis-read or model-scoped.
   return {
     ...accounts,
-    [provider]: { resetAt: resetAt.toISOString(), scope, updatedAt: now.toISOString() },
+    [provider]: { resetAt: resetAt.toISOString(), scope, updatedAt: now.toISOString(), ...(model ? { model } : {}) },
   };
 }
 

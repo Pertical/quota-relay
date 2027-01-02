@@ -1,15 +1,17 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const JobViewSchema = z.object({
   agentId: z.string(),
   provider: z.string(),
-  /** The session name Paseo displays, which is its workspace name. */
+  /** The session's title in Paseo, falling back to its workspace name when untitled. */
   title: z.string().nullable(),
   /** The project Paseo shows for this session, so same-project sessions can be grouped. */
   projectName: z.string().nullable(),
   kind: z.enum(["resume", "handoff", "confirm"]),
   handoffAgentId: z.string().nullable(),
+  handoffTarget: z.string().nullable().optional(),
+  handoffReason: z.enum(["limit", "manual"]).nullable().optional(),
   dueAt: z.string(),
   attempts: z.number().int().nonnegative(),
   status: z.enum(["pending", "sent"]),
@@ -26,6 +28,8 @@ export const JobViewSchema = z.object({
   transient: z.boolean().optional(),
   /** Set when the resume waits out a connection failure instead of a usage limit. */
   cause: z.enum(["connection"]).optional(),
+  /** The workspace containing this session, used for sidebar workspace badges. */
+  workspaceId: z.string().nullable().optional(),
 });
 
 export type JobView = z.infer<typeof JobViewSchema>;
@@ -87,6 +91,21 @@ export const resumeNowRpc = defineRpc({
   output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
 });
 
+/** Hands an agent off right now, optionally to an explicit `provider` or `provider/model` target. */
+export const handoffNowRpc = defineRpc({
+  name: "relay.handoff-now",
+  input: z.object({
+    agentId: z.string().min(1),
+    target: z.string().trim().max(200).optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    handoffAgentId: z.string().nullable(),
+    target: z.string().nullable(),
+    error: z.string().nullable(),
+  }),
+});
+
 /** Sends the original session back to review the replacement before its reset has arrived. */
 export const returnNowRpc = defineRpc({
   name: "relay.return-now",
@@ -135,6 +154,8 @@ export const CatalogProviderSchema = z.object({
   /** True only when usage is known and the reported window is still spent. */
   spent: z.boolean(),
   models: z.array(CatalogModelSchema),
+  /** Agent permission modes this provider offers; empty when it reports none. */
+  modes: z.array(z.object({ id: z.string(), label: z.string(), isDefault: z.boolean() })),
 });
 
 /** Paseo's providers and models, with the usage needed to keep spent accounts out of the picker. */
@@ -146,4 +167,11 @@ export const providerCatalogRpc = defineRpc({
     /** False when Paseo's provider list could not be read; the screen falls back to manual entry. */
     checked: z.boolean(),
   }),
+});
+
+/** Pushes a revision bump whenever jobs, accounts, or recent history change on the daemon. */
+export const updatesSubscription = defineSubscription({
+  name: "relay.updates",
+  input: z.object({}),
+  event: z.object({ rev: z.number().int().nonnegative() }),
 });

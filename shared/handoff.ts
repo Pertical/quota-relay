@@ -2,15 +2,18 @@ import { z } from "zod";
 
 /**
  * One fallback target, written as `provider` or `provider/model`, with an optional thinking level
- * after it: `codex/gpt-5 (high)`. Without a level, the model runs at its own default.
+ * after it (`codex/gpt-5 (high)`) and an optional agent mode after that (`claude [bypassPermissions]`).
+ * Without a level or mode, the model runs at the provider's defaults.
  */
-export type FallbackTarget = { provider: string; model: string | null; thinking?: string };
+export type FallbackTarget = { provider: string; model: string | null; thinking?: string; mode?: string };
 
 /**
  * The level is set off by a space and parentheses because model ids already use the usual
  * separators: `claude-opus[1m]`, `name@20260101`, `vendor/model:free`.
  */
 const THINKING_SUFFIX = /\s+\(([^()\s]+)\)$/;
+/** The mode is set off by a space and square brackets; model ids may use brackets without a space. */
+const MODE_SUFFIX = /\s+\[([^\[\]\s]+)\]$/;
 
 /**
  * Parses the comma-separated chain from settings; blank entries are dropped. Order is priority.
@@ -21,13 +24,16 @@ export function parseChain(value: string): FallbackTarget[] {
     .map((part) => part.trim())
     .filter((part) => part.length > 0)
     .map((part): FallbackTarget => {
-      const thinking = THINKING_SUFFIX.exec(part)?.[1];
-      const selector = part.replace(THINKING_SUFFIX, "");
+      const mode = MODE_SUFFIX.exec(part)?.[1];
+      const withoutMode = mode ? part.replace(MODE_SUFFIX, "") : part;
+      const thinking = THINKING_SUFFIX.exec(withoutMode)?.[1];
+      const selector = thinking ? withoutMode.replace(THINKING_SUFFIX, "") : withoutMode;
       const slash = selector.indexOf("/");
       return {
         provider: slash === -1 ? selector : selector.slice(0, slash).trim(),
         model: slash === -1 ? null : selector.slice(slash + 1).trim() || null,
         ...(thinking ? { thinking } : {}),
+        ...(mode ? { mode } : {}),
       };
     })
     .filter((target) => target.provider.length > 0);
@@ -91,9 +97,10 @@ export function targetSelector(target: FallbackTarget): string {
   return target.model ? `${target.provider}/${target.model}` : target.provider;
 }
 
-/** The target as settings and history show it: the selector, plus its thinking level when one is set. */
+/** The target as settings and history show it: the selector, plus its thinking level and mode when set. */
 export function formatTarget(target: FallbackTarget): string {
-  return target.thinking ? `${targetSelector(target)} (${target.thinking})` : targetSelector(target);
+  const withThinking = target.thinking ? `${targetSelector(target)} (${target.thinking})` : targetSelector(target);
+  return target.mode ? `${withThinking} [${target.mode}]` : withThinking;
 }
 
 /** Writes targets back to the comma-separated settings form. */
@@ -145,6 +152,8 @@ export interface HandoffInput {
   files?: string[];
   /** The stopped agent's Paseo id, only when the user lets the new agent read its conversation. */
   conversationAgentId?: string | null;
+  /** Whether a limit forced the handoff or the user asked for it manually. */
+  reason?: "limit" | "manual";
 }
 
 /**
@@ -183,24 +192,41 @@ export const HANDOFF_LEAD = "You are continuing work started by another agent";
 /** Every return brief starts with this, so a later brief can tell it from a user request. */
 export const RETURN_LEAD = "Your account has quota again. While it was out, another agent";
 
-/** The newest few requests, redacted and bounded in both length and count, oldest first. */
+const TRIVIAL_REPLY =
+  /^(?:(?:yes|yeah|yep|ok|okay|sure)(?:[,.\s]+(?:please|proceed|go ahead|continue|resume|do it))?|please\s+proceed|proceed|continue|resume|go\s+ahead|go\s+on|keep\s+going|do\s+it|sounds\s+good|looks\s+good|lgtm|approved?|confirmed?|好的|好|继续|可以|行|确认)[!.,。！，\s]*$/i;
+
+/** True for bare acknowledgments or nudges that carry no task details of their own. */
+export function isTrivialReply(text: string): boolean {
+  const trimmed = text.trim();
+  return trimmed.length === 0 || TRIVIAL_REPLY.test(trimmed);
+}
+
+/**
+ * Keeps the opening task goal alongside the newest substantive requests, dropping bare
+ * acknowledgments like "yes" or "resume" when substantive messages exist. Redaction runs before
+ * clipping so a credential crossing a clip boundary never leaves a fragment behind.
+ */
 export function briefRequests(requests: string[]): string[] {
-  let budget = MAX_TOTAL_REQUEST_CHARS;
-  const kept: string[] = [];
-  for (const text of requests.slice(-MAX_REQUESTS).reverse()) {
-    const cleaned = clip(redact(text), MAX_REQUEST_CHARS);
-    if (!cleaned || cleaned.length > budget) continue;
-    budget -= cleaned.length;
-    kept.unshift(cleaned);
-  }
-  return kept;
+  const redacted = requests.map((text) => redact(text).trim()).filter((text) => text.length > 0);
+  if (redacted.length === 0) return [];
+  const substantive = redacted.filter((text) => !isTrivialReply(text));
+  const pool = substantive.length > 0 ? substantive : redacted;
+  const selected = pool.length > MAX_REQUESTS ? [pool[0], ...pool.slice(-(MAX_REQUESTS - 1))] : pool;
+  const capped = selected.map((text) => clip(text, MAX_REQUEST_CHARS));
+  const total = capped.reduce((sum, text) => sum + text.length, 0);
+  if (total <= MAX_TOTAL_REQUEST_CHARS) return capped;
+  const eachLimit = Math.max(1, Math.floor(MAX_TOTAL_REQUEST_CHARS / capped.length) - 1);
+  return capped.map((text) => clip(text, eachLimit));
 }
 
 export function handoffPrompt(input: HandoffInput): string {
   const lines: string[] = [];
+  const why =
+    input.reason === "manual"
+      ? "which the user handed off to this account."
+      : "which stopped because that account hit its usage limit.";
   lines.push(
-    `${HANDOFF_LEAD} (Paseo agent id ${input.sourceAgentId}) on ${input.sourceProvider}, ` +
-      "which stopped because that account hit its usage limit.",
+    `${HANDOFF_LEAD} (Paseo agent id ${input.sourceAgentId}) on ${input.sourceProvider}, ${why}`,
   );
   lines.push(
     "The same working directory already contains its edits and uncommitted changes. " +

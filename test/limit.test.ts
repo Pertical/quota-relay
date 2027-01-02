@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isLimitNotice, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
+import { isLimitNotice, isStructuredLimit, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
 
 const now = new Date("2026-11-25T02:00:00.000Z");
 
@@ -165,4 +165,111 @@ test("synthetic provider limit matching is strict and scoped to antigravity", ()
   assert.equal(isSyntheticProviderLimit("antigravityx", exact), false);
   assert.equal(isSyntheticProviderLimit("antigravity", `Note: ${exact}`), false);
   assert.equal(isSyntheticProviderLimit("antigravity", `${exact}\nHere is the next step.`), false);
+});
+
+test("date- and weekday-qualified resets parse with rollover and validation", () => {
+  const janNow = new Date("2027-01-02T00:00:00.000Z"); // Saturday
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Jan 6, 10am (Asia/Shanghai)", janNow)?.toISOString(),
+    "2027-01-06T02:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Jan 6 at 10:30pm (UTC)", janNow)?.toISOString(),
+    "2027-01-06T22:30:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets 6 Jan at 14:00 (UTC)", janNow)?.toISOString(),
+    "2027-01-06T14:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Tue, Jan 5 at 10am (UTC)", janNow)?.toISOString(),
+    "2027-01-05T10:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Jan 4, 10am (UTC)", new Date("2026-12-31T10:00:00.000Z"))?.toISOString(),
+    "2027-01-04T10:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Mon 10am (UTC)", janNow)?.toISOString(),
+    "2027-01-04T10:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Friday at 14:00 (UTC)", janNow)?.toISOString(),
+    "2027-01-08T14:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Sat 00:00 (UTC)", janNow)?.toISOString(),
+    "2027-01-09T00:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Feb 30, 10am (UTC)", new Date("2027-02-26T00:00:00.000Z")),
+    null,
+  );
+  assert.equal(
+    parseResetAt("You've hit your weekly limit · resets Jan 6, 2099, 10am (UTC)", janNow),
+    null,
+  );
+});
+
+test("bare UTC/GMT zones, reset-prefixed relative clauses, and quoted structured errors", () => {
+  const now = new Date("2027-01-02T00:00:00.000Z");
+  assert.equal(
+    parseResetAt("You've hit your session limit. Resets at 03:30 UTC", now)?.toISOString(),
+    "2027-01-02T03:30:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("You've hit your session limit. Resets at 04:00 GMT", now)?.toISOString(),
+    "2027-01-02T04:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Rate limit: 60 requests in 1 minute. Resets in 2 hours.", now)?.toISOString(),
+    "2027-01-02T02:00:00.000Z",
+  );
+  assert.equal(isLimitNotice("```json\n{\"error\":\"usage_limit_reached\"}\n```"), false);
+  assert.equal(isStructuredLimit("```json\n{\"error\":\"usage_limit_reached\"}\n```"), true);
+  assert.equal(isLimitNotice("    Rate limit exceeded"), false);
+  assert.equal(isStructuredLimit("    Rate limit exceeded"), true);
+});
+
+test("explicit reset clauses outrank retry hints, and fixed UTC/GMT offsets are honoured", () => {
+  const now = new Date("2027-01-02T00:00:00.000Z");
+  assert.equal(
+    parseResetAt("Retry in 1 minute. Resets in 2 hours.", now)?.toISOString(),
+    "2027-01-02T02:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Retry after 60 seconds. Resets 3pm (UTC)", now)?.toISOString(),
+    "2027-01-02T15:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Rate limit: 60 requests in 1 minute. Resets at 03:30 UTC", now)?.toISOString(),
+    "2027-01-02T03:30:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("resets at 3pm (UTC), try again in 2 hours", now)?.toISOString(),
+    "2027-01-02T15:00:00.000Z",
+  );
+  assert.equal(parseResetAt("resets 3pm utc", now)?.toISOString(), "2027-01-02T15:00:00.000Z");
+  assert.equal(parseResetAt("resets 3pm GMT+8", now)?.toISOString(), "2027-01-02T07:00:00.000Z");
+  assert.equal(parseResetAt("resets 3pm (UTC-5)", now)?.toISOString(), "2027-01-02T20:00:00.000Z");
+});
+
+test("a retry clock never outranks an explicit reset duration or clock", () => {
+  const now = new Date("2027-01-02T00:00:00.000Z");
+  assert.equal(
+    parseResetAt("Try again at 10am. Resets in 2 hours.", now)?.toISOString(),
+    "2027-01-02T02:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Resets in 2 hours. Try again at 10am.", now)?.toISOString(),
+    "2027-01-02T02:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Try again at 10am. Resets at 3pm (UTC).", now)?.toISOString(),
+    "2027-01-02T15:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Try again at 10am (UTC).", now)?.toISOString(),
+    "2027-01-02T10:00:00.000Z",
+  );
 });

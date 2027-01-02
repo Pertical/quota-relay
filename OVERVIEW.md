@@ -10,10 +10,16 @@ waiting. When the first account has quota again, the original agent can review t
 
 - **Leave long tasks running.** The reset time is read from the provider's own message, and the
   agent is told to continue once it has passed.
-- **See what is waiting.** The Quota Relay screen lists each stopped agent and when it continues, on
-  desktop and phone, with **Resume now** and **Cancel**.
-- **Move to another account.** Pick the providers, models and order. A new agent starts in the same
-  workspace with a short brief.
+- **See what is waiting.** The Quota Relay screen lists each stopped agent with a countdown and
+  when it continues, on desktop and phone, with **Resume now**, **Open** and **Cancel**. Workspaces
+  also show a compact status badge in the sidebar, and updates appear immediately.
+- **Move to another account.** Pick the providers, models and order, or tap a ready account right on
+  the Quota Relay screen. You can also run `/handoff` (optionally `/handoff provider/model`) in any
+  idle session, or trigger it from the Command Center. A new agent starts in the same workspace
+  with a short brief containing the opening task goal and latest substantive instructions.
+- **All nine Paseo languages.** Labels, settings, badges, errors, history details and commands
+  follow Paseo's language setting in English, Simplified Chinese, Japanese, Korean, Spanish, French,
+  Brazilian Portuguese, Russian and Arabic (with right-to-left layout).
 - **Bring the work back.** The original agent reviews the changes, then the replacement is archived.
 - **Recover from a dropped connection.** Optionally continue an agent whose turn failed because the
   network went down.
@@ -24,7 +30,8 @@ Resuming after a limit needs no setup. Everything else is off until you turn it 
 settings. It requires Paseo 0.17 or newer.
 
 To switch accounts, turn on **Switch account instead of waiting** and add accounts in the order to
-try. They must already be set up as providers in Paseo. Switching spends the other account's quota.
+try. They must already be set up as providers in Paseo. Once accounts are added, you can also turn
+**Automatic handoffs** on or off right from the Quota Relay screen. Switching spends the other account's quota.
 
 On a phone, Quota Relay is in the sidebar under **Plugins**. Paseo asks you to allow the plugin's
 code on each device first.
@@ -34,9 +41,12 @@ code on each device first.
 - **Automatic resumes**: the master switch. On by default.
 - **Also resume after a connection failure**: tries the same agent again after about 1, 3, 10, then
   30 minutes. Never switches accounts.
-- **Switch account instead of waiting**: moves the task to the next account that is not out of quota.
-- **Accounts**: the order to try, each with its own model and thinking level. An account known to be
-  out, or under 5%, is skipped. One without usage data is assumed to have quota.
+- **Switch account instead of waiting** (**Automatic handoffs** on the Quota Relay screen): moves the task to the next account that is not out of quota.
+- **Accounts**: the order to try, each with its own model, thinking level and agent mode. An account
+  known to be out, or under 5%, is skipped. One without usage data is assumed to have quota.
+- **Agent mode** (per account): the permission mode for the new agent, such as Bypass or Auto
+  mode, so a handoff can continue without waiting for approval prompts. The provider's default
+  applies when none is chosen.
 - **Prefer the account with the most quota left**: uses Paseo's usage data instead of list order.
 - **Maximum handoffs per task**: how many times one task may move. One by default.
 - **Return to the original session after its reset**: has the original agent review the
@@ -48,6 +58,9 @@ code on each device first.
 
 - It sends one continue prompt within about a minute of the stated reset, and tries up to three
   times per stop.
+- If quota comes back early, such as a surprise reset, it continues then. It notices from Paseo's usage
+  data, or when another agent finishes a new turn on the same account and model. Antigravity's usage
+  only updates when you press **Refresh** in Usage.
 - A short rate limit with no reset time waits two minutes on the same agent and never switches.
 - Billing, credit and context-window stops are ignored.
 - If a limit only appears in the agent's own text, it asks you to confirm before doing anything.
@@ -75,7 +88,7 @@ code on each device first.
 
 - Quota cannot be checked in advance, so a resume may arrive early. It counts as a try.
 - A handoff starts a new agent from a brief, not the full session, so it may repeat some work. It
-  uses the new provider's default permission mode.
+  uses the mode chosen for that account, or the new provider's default permission mode.
 - After a daemon restart, scheduled resumes start once a Paseo app connects to the daemon.
 - It covers the daemon it is installed on. Install it on each host whose agents you want covered; the
   screen then has a host picker.

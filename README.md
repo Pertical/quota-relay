@@ -31,20 +31,34 @@ Nothing to set up. When an agent hits a usage limit, it appears in the **Quota R
 under its project and current session name, with the time it will continue. You can resume it now
 or cancel.
 
-To move tasks to another account instead of waiting, open **Settings → Quota Relay**, turn on
-**Switch account instead of waiting**, and add accounts in the order to try. Each account is
+To move tasks to another account instead of waiting, open **Settings → Plugins → Quota Relay**, turn on
+**Switch account instead of waiting**, and add accounts in the order to try. Once accounts are set
+up, you can also turn **Automatic handoffs** on or off right from the **Quota Relay** screen. Each account is
 chosen from Paseo's providers and models. Only providers with quota left, or relays that don't
 report usage, are offered. Each model shows what is left for it, since some providers meter their
-models separately. Each account also has a **Thinking level**, when its model offers a choice.
+models separately. Each account also has a **Thinking level**, when its model offers a choice, and
+a **Mode** (for example Claude's Bypass or Auto mode) so a handoff can keep working without waiting
+for permission prompts. Without a chosen mode, the provider's default applies.
 
-When a task has moved, its card under **Handed off** has **Return**, **Open** and **Dismiss**.
+When a task has moved, its card under **Handed off** has **Return**, **Open new**, **Original** and **Dismiss**.
 **Return** asks the original session to review the replacement's work. Turn on **Return to the
 original session after its reset** to do that automatically when the original account has quota
 again; the replacement is archived after the original's review turn completes.
 
+You can also move any idle session by hand with `/handoff` (or `/handoff provider/model`), or from
+the Command Center with **Hand off this session**. With no accounts listed yet, turning on
+**Automatic handoffs** offers one-tap buttons for ready accounts, and `/handoff` picks another
+ready account with quota left automatically.
+
+The plugin UI follows Paseo's language setting across all 9 supported languages: English (`en`),
+Simplified Chinese (`zh-CN`), Japanese (`ja`), Korean (`ko`), Spanish (`es`), French (`fr`),
+Brazilian Portuguese (`pt-BR`), Russian (`ru`), and Arabic (`ar`, with right-to-left layout).
+Workspaces with waiting, unconfirmed, or handed-off sessions also show a compact status badge in
+the sidebar, updated live over a plugin subscription.
+
 If Paseo's provider list can't be read, the same field accepts the text form: provider ids in
-order, with `/model` to pick a model and a thinking level in parentheses after a space, as in
-`claude-work, codex/gpt-5 (high)`.
+order, with `/model` to pick a model, a thinking level in parentheses after a space, and an agent
+mode in square brackets after a space, as in `claude-work [bypassPermissions], codex/gpt-5 (high) [auto]`.
 
 ## How it behaves
 
@@ -52,6 +66,10 @@ order, with `/model` to pick a model and a thinking level in parentheses after a
   `in 2 hours 10 minutes`, compact durations like `49h49m16s`, and `resets 3pm (Asia/Tokyo)` all
   work. At that time, plus up to a minute of jitter, it sends one continue prompt. Up to three
   tries per stop.
+- **Surprise resets.** If quota comes back before the stated reset, the agent continues then. Quota
+  Relay notices when Paseo's usage data goes from used up to quota left, or when another agent
+  finishes a new turn on the same account and model. Paseo refreshes Antigravity's usage only when
+  you press **Refresh** in Usage, so there it relies on that or on another agent's turn.
 - **Rate-limit blips.** A bare `429 Too Many Requests` with no reset is not a used-up
   subscription. It waits two minutes on the same agent and never switches accounts.
 - **Connection failures.** Off by default. Turn on **Also resume after a connection failure** to
@@ -63,7 +81,8 @@ order, with `/model` to pick a model and a thinking level in parentheses after a
   wrapping around at the end. The order is followed exactly; accounts that are out, or under 5%, are
   skipped, and one Paseo has no usage for is assumed to have quota. If every account is out, or
   the reset is under 15 minutes away, the task waits for its own reset. The new agent gets a short brief: the stopped agent's
-  Paseo id, your recent requests and answers to its questions, the folder the stopped agent was
+  Paseo id, your opening request and latest substantive instructions (skipping bare replies like
+  "yes" or "proceed"), answers to its questions, the folder the stopped agent was
   working in, and the files it edited (paths only). It is told to inspect the working tree first.
 - **Read the conversation.** Off by default. Turn on **Let the new agent read the stopped agent's
   conversation** to have the brief tell the new agent to read the stopped agent's messages, through
@@ -136,7 +155,8 @@ would be poll-based and less precise than the per-daemon hook.
 - A handoff can't carry the provider session. The new agent starts from the brief, not the
   transcript, so it may repeat some work.
 - The new agent starts in the workspace root and is told which folder to continue in.
-- The new agent uses the target provider's default permission mode, not the stopped agent's.
+- The new agent uses the mode chosen for that account, or the target provider's default permission
+  mode, not the stopped agent's.
 - The return prompt is a brief, not the replacement's transcript. It names the edited files, but
   reasoning that stayed in the replacement's conversation is not copied.
 - Archiving a replacement preserves its history and the files in the workspace. It stops the

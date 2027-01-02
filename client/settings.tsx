@@ -14,21 +14,17 @@ import {
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
-import { useAutosave } from "./autosave";
 import { formatChain, parseChain, type FallbackTarget } from "../shared/handoff";
 import type { CatalogModel, CatalogProvider } from "../shared/providers";
 import { checkChainRpc, providerCatalogRpc } from "../shared/rpc";
 import { MAX_HOPS_LIMIT, relaySettings, type Settings } from "../shared/settings";
-
-const HOP_OPTIONS = Array.from({ length: MAX_HOPS_LIMIT + 1 }, (_, hops) => {
-  return {
-    value: String(hops),
-    label: hops === 0 ? "No handoffs" : hops === 1 ? "1 handoff" : `${hops} handoffs`,
-  };
-});
+import { useAutosave } from "./autosave";
+import { isRtlLocale, useRelayI18n } from "./i18n";
 
 /** The select's value for "no level chosen". Levels are ids such as `high`, so this cannot be one. */
 const DEFAULT_THINKING = "(default)";
+/** The select's value for "no mode chosen"; the provider's default mode applies. */
+const DEFAULT_MODE = "(default)";
 
 const MAX_CHAIN_CHARS = 400;
 const MAX_NOTE_CHARS = 2000;
@@ -41,53 +37,17 @@ interface Draft {
   note?: string;
 }
 
-/** The settings a draft would save, or an error for the field that is too long. */
-function draftPatch(draft: Draft): { patch: Partial<Settings>; chainError: string | null; noteError: string | null } {
-  const chain = draft.chain?.trim();
-  const note = draft.note?.trim();
-  const chainError = chain !== undefined && chain.length > MAX_CHAIN_CHARS ? `Not saved: ${MAX_CHAIN_CHARS} characters at most.` : null;
-  const noteError = note !== undefined && note.length > MAX_NOTE_CHARS ? `Not saved: ${MAX_NOTE_CHARS} characters at most.` : null;
-  return {
-    patch: {
-      ...(chain !== undefined && !chainError ? { fallbackChain: chain } : {}),
-      ...(note !== undefined && !noteError ? { handoffNote: note || null } : {}),
-    },
-    chainError,
-    noteError,
-  };
-}
+/** Text from a closed screen whose close-time flush failed, kept per host for the next open. */
+const leftoverDrafts = new Map<string, Draft>();
 
 /** Which account row the picker is editing, and which provider step it is on. */
 type Chooser = { index: number | null };
 
-/** One line naming chain entries a handoff could not use, or null when the chain looks fine. */
-function chainWarning(check: { unknown: string[]; unavailable: string[]; checked: boolean } | undefined): string | null {
-  if (!check?.checked) return null;
-  const parts: string[] = [];
-  if (check.unknown.length > 0) parts.push(`Not a provider on this host: ${check.unknown.join(", ")}`);
-  if (check.unavailable.length > 0) parts.push(`Not available right now: ${check.unavailable.join(", ")}`);
-  return parts.length > 0 ? parts.join(". ") : null;
-}
-
-function usageStatus(usage: { spent: boolean; remainingPct: number | null }): string {
-  if (usage.spent) return "out of quota";
-  if (usage.remainingPct === null) return "usage unknown";
-  return `${Math.round(usage.remainingPct)}% left`;
-}
-
-function providerStatus(provider: CatalogProvider): string {
-  return provider.available ? usageStatus(provider) : "unavailable";
-}
-
-function providerHint(provider: CatalogProvider): string {
-  const models =
-    provider.models.length === 0
-      ? "default model only"
-      : `${provider.models.length} model${provider.models.length === 1 ? "" : "s"}`;
-  return `${providerStatus(provider)} · ${models}`;
-}
-
-export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
+export function RelaySettingsScreen({ theme, host }: PluginSurfaceProps) {
+  const { t, locale } = useRelayI18n();
+  const hostId = host.id;
+  const rtl = isRtlLocale(locale);
+  const writingDirection = rtl ? ("rtl" as const) : ("ltr" as const);
   const settings = useSettings(relaySettings);
   const checkChain = useRpc(checkChainRpc);
   const providerCatalog = useRpc(providerCatalogRpc);
@@ -97,33 +57,96 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   const [chooser, setChooser] = useState<Chooser | null>(null);
   const [draft, setDraft] = useState<Draft>({});
   const { pending, change, flush } = useAutosave<Settings>(settings, (ok, changed) => {
-    if (!ok) toast.show("Could not save. Showing the latest saved settings.", { variant: "error" });
+    if (!ok) toast.show(t("settings.saveFailed"), { variant: "error" });
     // A switch shows its own state; the list and the text fields need to say they were saved.
-    else if ("fallbackChain" in changed || "handoffNote" in changed) toast.show("Saved", { variant: "success" });
+    else if ("fallbackChain" in changed || "handoffNote" in changed) toast.show(t("settings.saved"), { variant: "success" });
   });
 
+  const draftPatch = (current: Draft): { patch: Partial<Settings>; chainError: string | null; noteError: string | null } => {
+    const chainText = current.chain?.trim();
+    const noteText = current.note?.trim();
+    const chainError =
+      chainText !== undefined && chainText.length > MAX_CHAIN_CHARS
+        ? t("settings.chainTooLong", { max: MAX_CHAIN_CHARS })
+        : null;
+    const noteError =
+      noteText !== undefined && noteText.length > MAX_NOTE_CHARS
+        ? t("settings.noteTooLong", { max: MAX_NOTE_CHARS })
+        : null;
+    return {
+      patch: {
+        ...(chainText !== undefined && !chainError ? { fallbackChain: chainText } : {}),
+        ...(noteText !== undefined && !noteError ? { handoffNote: noteText || null } : {}),
+      },
+      chainError,
+      noteError,
+    };
+  };
+
+  const chainWarning = (result: { unknown: string[]; unavailable: string[]; checked: boolean } | undefined): string | null => {
+    if (!result?.checked) return null;
+    const parts: string[] = [];
+    if (result.unknown.length > 0) parts.push(t("settings.unknownProviders", { providers: result.unknown.join(", ") }));
+    if (result.unavailable.length > 0) {
+      parts.push(t("settings.unavailableProviders", { providers: result.unavailable.join(", ") }));
+    }
+    return parts.length > 0 ? parts.join(". ") : null;
+  };
+
+  const usageStatus = (usage: { spent: boolean; remainingPct: number | null }): string => {
+    if (usage.spent) return t("settings.usageOut");
+    if (usage.remainingPct === null) return t("settings.usageUnknown");
+    return t("settings.usageLeft", { pct: Math.round(usage.remainingPct) });
+  };
+
+  const providerStatus = (provider: CatalogProvider): string => {
+    return provider.available ? usageStatus(provider) : t("settings.providerUnavailable");
+  };
+
+  const providerHint = (provider: CatalogProvider): string => {
+    const models =
+      provider.models.length === 0
+        ? t("settings.defaultModelOnly")
+        : t("settings.modelCount", { count: provider.models.length });
+    return `${providerStatus(provider)} · ${models}`;
+  };
+
+  const hopOptions = Array.from({ length: MAX_HOPS_LIMIT + 1 }, (_, hops) => ({
+    value: String(hops),
+    label: hops === 0 ? t("settings.hopNone") : t("settings.hopCount", { count: hops }),
+  }));
+
   const savedChain = settings.status === "ready" ? settings.values.fallbackChain : "";
-  const switching = settings.status === "ready" && settings.values.autoSwitch;
+  const switching = settings.status === "ready" && (pending.autoSwitch ?? settings.values.autoSwitch);
 
   const check = useQuery({
     queryKey: ["quota-relay", "check-chain", savedChain],
     queryFn: () => checkChain({ chain: savedChain }),
     enabled: switching && savedChain.trim().length > 0,
-    staleTime: 5 * 60_000,
+    staleTime: (query) => (query.state.data?.checked ? 5 * 60_000 : 0),
   });
   const catalog = useQuery({
     queryKey: ["quota-relay", "providers"],
     queryFn: () => providerCatalog({}),
     enabled: switching,
-    staleTime: 5 * 60_000,
+    staleTime: (query) => (query.state.data?.checked && query.state.data.providers.length > 0 ? 5 * 60_000 : 0),
   });
 
   // Reset wipes every setting, so it takes a second tap.
   const [confirmReset, setConfirmReset] = useState(false);
 
   // Text fields save once typing pauses, or when the screen closes before that.
-  const unsaved = useRef({ draft, flush });
-  unsaved.current = { draft, flush };
+  const prevHostId = useRef(hostId);
+  const activeHost = useRef({ hostId, settings, draft, flush, draftPatch });
+  useEffect(() => {
+    activeHost.current = { hostId, settings, draft, flush, draftPatch };
+  });
+  useEffect(() => {
+    if (prevHostId.current !== hostId) {
+      prevHostId.current = hostId;
+      setDraft({});
+    }
+  }, [hostId]);
   useEffect(() => {
     if (draft.chain === undefined && draft.note === undefined) return;
     const { patch, chainError, noteError } = draftPatch(draft);
@@ -140,16 +163,54 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   }, [draft]);
   useEffect(
     () => () => {
-      const { patch } = draftPatch(unsaved.current.draft);
-      if (Object.keys(patch).length > 0) unsaved.current.flush(patch);
+      const snapshot = activeHost.current;
+      const currentDraft = snapshot.draft;
+      const { patch } = snapshot.draftPatch(currentDraft);
+      if (Object.keys(patch).length === 0) return;
+      void snapshot.flush(patch, snapshot.settings).then((ok) => {
+        if (ok) return;
+        leftoverDrafts.set(hostId, {
+          ...(currentDraft.chain !== undefined ? { chain: currentDraft.chain } : {}),
+          ...(currentDraft.note !== undefined ? { note: currentDraft.note } : {}),
+        });
+      });
     },
-    [],
+    [hostId],
   );
 
   // Show a value saved elsewhere, but never replace text that is being typed.
   const shown = settings.status === "ready" ? { ...settings.values, ...pending } : null;
   const shownChain = shown?.fallbackChain ?? "";
   const shownNote = shown?.handoffNote ?? "";
+  const readySettings = settings.status === "ready" ? settings : null;
+  const savedChainValue = readySettings?.values.fallbackChain;
+  const savedNoteValue = readySettings?.values.handoffNote;
+  const savedRevision = readySettings?.revision;
+  useEffect(() => {
+    if (!readySettings) return;
+    const leftover = leftoverDrafts.get(hostId);
+    if (!leftover) return;
+    leftoverDrafts.delete(hostId);
+    const restored: Draft = {};
+    if (leftover.chain !== undefined && leftover.chain.trim() !== readySettings.values.fallbackChain) {
+      restored.chain = leftover.chain;
+    }
+    if (leftover.note !== undefined && leftover.note.trim() !== (readySettings.values.handoffNote ?? "")) {
+      restored.note = leftover.note;
+    }
+    if (Object.keys(restored).length === 0) return;
+    if (restored.chain !== undefined && chain.current && chain.current.getText() !== restored.chain) {
+      chain.current.replaceText(restored.chain);
+    }
+    if (restored.note !== undefined && note.current && note.current.getText() !== restored.note) {
+      note.current.replaceText(restored.note);
+    }
+    setDraft((current) => ({
+      ...(restored.chain !== undefined && current.chain === undefined ? { chain: restored.chain } : {}),
+      ...(restored.note !== undefined && current.note === undefined ? { note: restored.note } : {}),
+      ...current,
+    }));
+  }, [savedRevision, hostId, savedChainValue, savedNoteValue]);
   useEffect(() => {
     if (draft.chain === undefined && chain.current && chain.current.getText().trim() !== shownChain) chain.current.replaceText(shownChain);
     if (draft.note === undefined && note.current && note.current.getText().trim() !== shownNote) note.current.replaceText(shownNote);
@@ -157,28 +218,30 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
 
   if (settings.status !== "ready") {
     return (
-      <SettingsSection title="Quota Relay">
-        <SettingsCard>
-          <Text style={{ color: theme.colors.foreground }}>
-            {settings.status === "loading" ? "Loading…" : "Settings are unavailable."}
-          </Text>
-          {settings.status !== "loading" ? (
-            <SettingsAction
-              label="Quota Relay settings"
-              hint={settings.error}
-              actionLabel={confirmReset ? "Tap again to reset all settings" : "Reset"}
-              onPress={() => {
-                if (!confirmReset) {
-                  setConfirmReset(true);
-                  return;
-                }
-                setConfirmReset(false);
-                void settings.reset();
-              }}
-            />
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
+      <View style={{ direction: writingDirection }}>
+        <SettingsSection title={t("title")}>
+          <SettingsCard>
+            <Text style={{ color: theme.colors.foreground, writingDirection }}>
+              {settings.status === "loading" ? t("settings.loading") : t("settings.unavailable")}
+            </Text>
+            {settings.status !== "loading" ? (
+              <SettingsAction
+                label={t("settings.settingsLabel")}
+                hint={settings.error}
+                actionLabel={confirmReset ? t("settings.tapAgainReset") : t("settings.reset")}
+                onPress={() => {
+                  if (!confirmReset) {
+                    setConfirmReset(true);
+                    return;
+                  }
+                  setConfirmReset(false);
+                  void settings.reset();
+                }}
+              />
+            ) : null}
+          </SettingsCard>
+        </SettingsSection>
+      </View>
     );
   }
 
@@ -191,12 +254,12 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     borderRadius: 8,
     backgroundColor: theme.colors.surface2,
   };
-  const buttonText = { color: theme.colors.foreground, fontSize: 13 };
-  const removeText = { color: theme.colors.statusDanger, fontSize: 13 };
+  const buttonText = { color: theme.colors.foreground, fontSize: 13, writingDirection };
+  const removeText = { color: theme.colors.statusDanger, fontSize: 13, writingDirection };
   const saveRows = (next: FallbackTarget[]) => {
     const fallbackChain = formatChain(next);
     if (fallbackChain.length > MAX_CHAIN_CHARS) {
-      toast.show(`The accounts list is too long (${MAX_CHAIN_CHARS} characters max).`, { variant: "error" });
+      toast.show(t("settings.listTooLong", { max: MAX_CHAIN_CHARS }), { variant: "error" });
       return;
     }
     change({ fallbackChain });
@@ -213,18 +276,19 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   const providerFor = (providerId: string): CatalogProvider =>
     byProvider.get(providerId) ?? {
       provider: providerId,
-      label: `${providerId} (not on this host)`,
+      label: t("settings.notOnHost", { provider: providerId }),
       available: false,
       remainingPct: null,
       spent: false,
       models: [],
+      modes: [],
     };
 
   const accountLabel = (row: FallbackTarget): string => {
     const provider = byProvider.get(row.provider);
     const model = row.model
-      ? provider?.models.find((entry) => entry.id === row.model)?.label ?? `${row.model} (not listed)`
-      : "Default model";
+      ? provider?.models.find((entry) => entry.id === row.model)?.label ?? t("settings.notListed", { model: row.model })
+      : t("settings.defaultModel");
     return `${provider?.label ?? row.provider} · ${model}`;
   };
 
@@ -241,9 +305,28 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     if (levels.length === 0 && !unlisted) return [];
     const standard = levels.find((level) => level.isDefault);
     return [
-      { value: DEFAULT_THINKING, label: standard ? `Default (${standard.label})` : "Default" },
+      {
+        value: DEFAULT_THINKING,
+        label: standard ? t("settings.defaultThinkingNamed", { label: standard.label }) : t("settings.defaultThinking"),
+      },
       ...levels.map((level) => ({ value: level.id, label: level.label })),
-      ...(unlisted && row.thinking ? [{ value: row.thinking, label: `${row.thinking} (not offered)` }] : []),
+      ...(unlisted && row.thinking ? [{ value: row.thinking, label: t("settings.notOffered", { level: row.thinking }) }] : []),
+    ];
+  };
+
+  /** The permission modes the row's provider offers, plus its provider default. */
+  const modeOptions = (row: FallbackTarget): Array<{ value: string; label: string }> => {
+    const modes = byProvider.get(row.provider)?.modes ?? [];
+    const unlisted = row.mode !== undefined && !modes.some((mode) => mode.id === row.mode);
+    if (modes.length === 0 && !unlisted) return [];
+    const standard = modes.find((mode) => mode.isDefault);
+    return [
+      {
+        value: DEFAULT_MODE,
+        label: standard ? t("settings.defaultModeNamed", { label: standard.label }) : t("settings.defaultMode"),
+      },
+      ...modes.map((mode) => ({ value: mode.id, label: mode.label })),
+      ...(unlisted && row.mode ? [{ value: row.mode, label: t("settings.notOffered", { level: row.mode }) }] : []),
     ];
   };
 
@@ -257,12 +340,30 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     );
   };
 
+  const chooseMode = (index: number, value: string) => {
+    saveRows(
+      rows.map((entry, at) => {
+        if (at !== index) return entry;
+        const { mode: _previous, ...rest } = entry;
+        return value === DEFAULT_MODE ? rest : { ...rest, mode: value };
+      }),
+    );
+  };
+
   const accountHint = (row: FallbackTarget, index: number): string => {
     const provider = byProvider.get(row.provider);
     // A chosen or default model can be metered apart from the rest of its provider.
     const model = modelFor(row);
-    const status = !provider ? "not on this host" : provider.available && model ? usageStatus(model) : providerStatus(provider);
-    return `Account ${index + 1}${index === 0 ? " · tried first" : ""} · ${status}`;
+    const status = !provider
+      ? t("settings.notOnThisHost")
+      : provider.available && model
+        ? usageStatus(model)
+        : providerStatus(provider);
+    return t("settings.accountHint", {
+      index: index + 1,
+      first: index === 0 ? t("settings.firstSuffix") : "",
+      status,
+    });
   };
 
   const anyEligible = providers.some((provider) => provider.available && !provider.spent);
@@ -270,14 +371,14 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     (provider) => provider.available && !provider.spent && !usedProviders.has(provider.provider),
   );
   const addHint = canAdd
-    ? "Pick a provider and model. Only accounts with quota left, or relays with unknown usage, are offered."
+    ? t("settings.addHintCanAdd")
     : anyEligible
-      ? "Every account with quota left is already in the list."
-      : "No accounts with quota left are available right now.";
+      ? t("settings.addHintAllInList")
+      : t("settings.addHintNoneLeft");
 
   const orderOptions = rows.map((_, index) => ({
     value: String(index + 1),
-    label: index === 0 ? "1 (first)" : String(index + 1),
+    label: index === 0 ? t("settings.orderFirst") : String(index + 1),
   }));
 
   const chooserIndex = chooser?.index ?? null;
@@ -310,7 +411,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     ) {
       models.push({
         id: chooserCurrentModel,
-        label: `${chooserCurrentModel} (not listed)`,
+        label: t("settings.notListed", { model: chooserCurrentModel }),
         isDefault: false,
         remainingPct: null,
         spent: false,
@@ -336,23 +437,25 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     // Keep the chosen level when the new model offers it too; levels differ from model to model.
     const level = chooserRow?.thinking;
     if (level && modelFor(row)?.thinking.some((entry) => entry.id === level)) row.thinking = level;
+    const mode = chooserRow?.mode;
+    if (mode && provider === chooserRow?.provider) row.mode = mode;
     saveRows(chooser.index === null ? [...rows, row] : rows.map((entry, index) => (index === chooser.index ? row : entry)));
     setChooser(null);
   };
 
   return (
-    <>
-      <SettingsSection title="Resume">
+    <View style={{ direction: writingDirection }}>
+      <SettingsSection title={t("settings.resumeSection")}>
         <SettingsCard>
           <SettingsSwitch
-            label="Automatic resumes"
-            hint="When an agent stops at a usage limit, continue it once the limit resets."
+            label={t("settings.automaticResumes")}
+            hint={t("settings.automaticResumesHint")}
             value={values.enabled}
             onValueChange={(enabled) => change({ enabled })}
           />
           <SettingsSwitch
-            label="Also resume after a connection failure"
-            hint="When a turn fails because the network dropped, continue the same agent after 1, 3, 10, then 30 minutes. Never switches accounts."
+            label={t("settings.reconnectLabel")}
+            hint={t("settings.reconnectHint")}
             value={values.resumeAfterDisconnect}
             disabled={!values.enabled}
             onValueChange={(resumeAfterDisconnect) => change({ resumeAfterDisconnect })}
@@ -360,14 +463,11 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
         </SettingsCard>
       </SettingsSection>
 
-      <SettingsSection
-        title="Switch accounts"
-        info="Instead of waiting, start a new agent on another account that still has quota. It gets a short brief: your recent requests and the files the stopped agent edited."
-      >
+      <SettingsSection title={t("settings.switchSection")} info={t("settings.switchInfo")}>
         <SettingsCard>
           <SettingsSwitch
-            label="Switch account instead of waiting"
-            hint="Spends the other account's tokens. Short rate-limit blips never switch."
+            label={t("settings.switchLabel")}
+            hint={t("settings.switchHint")}
             value={values.autoSwitch}
             disabled={!values.enabled}
             onValueChange={(autoSwitch) => change({ autoSwitch })}
@@ -376,8 +476,9 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
             <>
               {catalogLoading ? (
                 <SettingsInput
-                  label="Accounts"
-                  hint="Loading Paseo's providers and models…"
+                  key="accounts-loading"
+                  label={t("settings.accountsLabel")}
+                  hint={t("settings.accountsLoading")}
                   initialValue=""
                   disabled
                   onChangeText={() => {}}
@@ -387,38 +488,47 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                   {rows.map((row, index) => (
                     <View key={`${index}-${row.provider}`} style={{ gap: 8 }}>
                       <SettingsRow label={accountLabel(row)} hint={accountHint(row, index)}>
-                        <View style={{ flexDirection: "row", gap: 8 }}>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
                           <Pressable
                             accessibilityRole="button"
-                            accessibilityLabel={`Change ${accountLabel(row)}`}
+                            accessibilityLabel={t("settings.changeLabel", { account: accountLabel(row) })}
                             style={({ pressed }) => [buttonStyle, pressed ? { opacity: 0.7 } : null]}
                             onPress={() => setChooser({ index })}
                           >
-                            <Text style={buttonText}>Change</Text>
+                            <Text style={buttonText}>{t("settings.change")}</Text>
                           </Pressable>
                           <Pressable
                             accessibilityRole="button"
-                            accessibilityLabel={`Remove account ${index + 1}`}
+                            accessibilityLabel={t("settings.removeLabel", { index: index + 1 })}
                             style={({ pressed }) => [buttonStyle, pressed ? { opacity: 0.7 } : null]}
                             onPress={() => removeRow(index)}
                           >
-                            <Text style={removeText}>Remove</Text>
+                            <Text style={removeText}>{t("settings.remove")}</Text>
                           </Pressable>
                         </View>
                       </SettingsRow>
                       {thinkingOptions(row).length > 0 ? (
                         <SettingsSelect
-                          label="Thinking level"
-                          hint="How much the new agent thinks. Higher levels use more quota."
+                          label={t("settings.thinkingLabel")}
+                          hint={t("settings.thinkingHint")}
                           value={row.thinking ?? DEFAULT_THINKING}
                           options={thinkingOptions(row)}
                           onValueChange={(value) => chooseThinking(index, value)}
                         />
                       ) : null}
+                      {modeOptions(row).length > 0 ? (
+                        <SettingsSelect
+                          label={t("settings.modeLabel")}
+                          hint={t("settings.modeHint")}
+                          value={row.mode ?? DEFAULT_MODE}
+                          options={modeOptions(row)}
+                          onValueChange={(value) => chooseMode(index, value)}
+                        />
+                      ) : null}
                       {rows.length > 1 ? (
                         <SettingsSelect
-                          label="Order"
-                          hint="Lower numbers are tried first."
+                          label={t("settings.orderLabel")}
+                          hint={t("settings.orderHint")}
                           value={String(index + 1)}
                           options={orderOptions}
                           onValueChange={(value) => moveRow(index, Number(value) - 1)}
@@ -427,22 +537,19 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                     </View>
                   ))}
                   <SettingsAction
-                    label={rows.length === 0 ? "Add an account" : "Add another account"}
+                    label={rows.length === 0 ? t("settings.addFirst") : t("settings.addAnother")}
                     hint={addHint}
-                    actionLabel="Add"
+                    actionLabel={t("settings.add")}
                     disabled={!canAdd}
                     onPress={() => setChooser({ index: null })}
                   />
                 </>
               ) : (
                 <SettingsInput
+                  key="accounts-manual"
                   ref={chain}
-                  label="Accounts"
-                  hint={
-                    catalogUnavailable
-                      ? "Paseo's provider list is unavailable; enter provider ids manually. Add /model to pick a model, and (high) after a space to pick a thinking level."
-                      : "Provider ids in order, comma separated. Add /model to pick a model, and (high) after a space to pick a thinking level. Accounts still out of quota are skipped."
-                  }
+                  label={t("settings.accountsLabel")}
+                  hint={catalogUnavailable ? t("settings.accountsUnavailable") : t("settings.accountsManual")}
                   error={draftErrors.chainError ?? (draft.chain === undefined ? chainWarning(check.data) : null)}
                   initialValue={draft.chain ?? values.fallbackChain}
                   placeholder="claude-work, claude-personal, codex"
@@ -453,43 +560,43 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
               )}
               <SettingsInput
                 ref={note}
-                label="Extra instructions"
-                hint="Optional. Added to every handoff brief. Saves when you stop typing."
+                label={t("settings.noteLabel")}
+                hint={t("settings.noteHint")}
                 error={draftErrors.noteError}
                 initialValue={draft.note ?? values.handoffNote ?? ""}
-                placeholder="Keep the existing API shape."
+                placeholder={t("settings.notePlaceholder")}
                 onChangeText={(text) => {
                   setDraft(({ note: _previous, ...rest }) => (text.trim() === (values.handoffNote ?? "") ? rest : { ...rest, note: text }));
                 }}
               />
               <SettingsSelect
-                label="Maximum handoffs per task"
-                hint="How many times one task may move to another account."
+                label={t("settings.maxHopsLabel")}
+                hint={t("settings.maxHopsHint")}
                 value={String(values.maxHops)}
-                options={HOP_OPTIONS}
+                options={hopOptions}
                 onValueChange={(value) => change({ maxHops: Number(value) })}
               />
               <SettingsSwitch
-                label="Return to the original session after its reset"
-                hint="Sends the original agent a review brief when its account has quota again, then archives the replacement. Off by default: it spends the original account's tokens."
+                label={t("settings.reclaimLabel")}
+                hint={t("settings.reclaimHint")}
                 value={values.reclaimAfterReset}
                 onValueChange={(reclaimAfterReset) => change({ reclaimAfterReset })}
               />
               <SettingsSwitch
-                label="Prefer the account with the most quota left"
-                hint="Uses Paseo's usage data to pick among eligible accounts. Accounts without data keep their order."
+                label={t("settings.rebalanceLabel")}
+                hint={t("settings.rebalanceHint")}
                 value={values.rebalance}
                 onValueChange={(rebalance) => change({ rebalance })}
               />
               <SettingsSwitch
-                label="Let the new agent read the stopped agent's conversation"
-                hint="Tells it to read the stopped agent's messages in Paseo. Off by default: the new agent may be another vendor, and nothing in the conversation is redacted."
+                label={t("settings.readConversationLabel")}
+                hint={t("settings.readConversationHint")}
                 value={values.handoffReadConversation}
                 onValueChange={(handoffReadConversation) => change({ handoffReadConversation })}
               />
               <SettingsSwitch
-                label="Include the stopped agent's last message"
-                hint="Off by default. The new agent may be another vendor, and that message can contain anything the agent read."
+                label={t("settings.includeLastMessageLabel")}
+                hint={t("settings.includeLastMessageHint")}
                 value={values.handoffIncludeLastMessage}
                 onValueChange={(handoffIncludeLastMessage) => change({ handoffIncludeLastMessage })}
               />
@@ -500,33 +607,38 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
 
       {chooser ? (
         <Modal
-          title={chooser.index === null ? "Add an account" : "Change account"}
+          title={chooser.index === null ? t("settings.modalAdd") : t("settings.modalChange")}
           open
           onOpenChange={(open) => {
             if (!open) setChooser(null);
           }}
         >
           <Modal.Content>
+            <View style={{ direction: writingDirection }}>
             {chooserProviders.map((provider) => {
               const current = provider.provider === chooserCurrentProvider;
               return (
                 <SettingsSection
                   key={provider.provider}
-                  title={`${provider.label}${current ? " · current" : ""}`}
+                  title={`${provider.label}${current ? t("settings.currentSuffix") : ""}`}
                 >
                   <SettingsCard>
                     <SettingsAction
-                      label={`Default model${current && chooserCurrentModel === null ? " (current)" : ""}`}
+                      label={current && chooserCurrentModel === null ? t("settings.defaultModelCurrent") : t("settings.defaultModel")}
                       hint={providerHint(provider)}
-                      actionLabel="Use"
+                      actionLabel={t("settings.use")}
                       onPress={() => chooseModel(provider.provider, null)}
                     />
                     {modelsFor(provider).map((model) => (
                       <SettingsAction
                         key={model.id}
-                        label={`${model.label}${current && chooserCurrentModel === model.id ? " (current)" : ""}`}
-                        hint={`${model.isDefault ? "Default model" : model.id} · ${usageStatus(model)}`}
-                        actionLabel="Use"
+                        label={
+                          current && chooserCurrentModel === model.id
+                            ? t("settings.modelCurrent", { label: model.label })
+                            : model.label
+                        }
+                        hint={`${model.isDefault ? t("settings.defaultModel") : model.id} · ${usageStatus(model)}`}
+                        actionLabel={t("settings.use")}
                         onPress={() => chooseModel(provider.provider, model.id)}
                       />
                     ))}
@@ -534,9 +646,10 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                 </SettingsSection>
               );
             })}
+            </View>
           </Modal.Content>
         </Modal>
       ) : null}
-    </>
+    </View>
   );
 }

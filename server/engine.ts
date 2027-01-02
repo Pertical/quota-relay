@@ -4,9 +4,10 @@ import { appendHistory, readHistory } from "./history";
 import { recentHistory, type HistoryEntry } from "../shared/history";
 import { isConnectionFailure } from "../shared/connection";
 import { coversWholeAccount, isLimitNotice, isStructuredLimit, isSubscriptionLimit, isSyntheticProviderLimit, limitScope, parseResetAt } from "../shared/limit";
-import { rankTargets } from "../shared/headroom";
+import { rankTargets, reportFor, targetHeadroom } from "../shared/headroom";
+import { separateQuota, sharesQuota } from "../shared/early";
 import { parseUsage, reconcileAccountsWithUsage, type UsageInfo } from "../shared/usage";
-import { DEFAULT_PROMPT, RECONNECT_PROMPT, type Settings } from "../shared/settings";
+import { DEFAULT_PROMPT, RECONNECT_PROMPT, relaySettings, type Settings } from "../shared/settings";
 import { pruneJobs, readJobs, writeJobs, type Job } from "./jobs";
 import { readAccounts, writeAccounts } from "./accounts-store";
 
@@ -16,7 +17,7 @@ export interface EngineApi {
     /** Every agent Paseo knows, used to read the names and projects it shows. Older hosts may not provide it. */
     list?(options?: { timeout?: number }): Promise<{
       entries?: Array<{
-        agent?: { id?: unknown; title?: unknown } | null;
+        agent?: { id?: unknown; title?: unknown; workspaceId?: unknown } | null;
         project?: { projectName?: unknown; workspaceName?: unknown } | null;
       } | null>;
     } | null>;
@@ -38,13 +39,14 @@ export interface EngineApi {
       entries?: ProviderEntry[] | null;
     } | null>;
     listModels?(provider: string, options?: { requestId?: string }): Promise<{ models?: unknown } | null>;
+    listModes?(provider: string, options?: { requestId?: string }): Promise<{ modes?: unknown } | null>;
   };
   workspaces?: {
     ref(workspaceId: string): {
       agents: {
         create(options: {
           idempotencyKey?: string;
-          config: { provider: string; thinkingOptionId?: string };
+          config: { provider: string; thinkingOptionId?: string; modeId?: string };
           prompt: string;
           title?: string;
           metadata?: Record<string, unknown>;
@@ -63,9 +65,21 @@ export interface AgentSnapshot {
   workspaceId?: string | null;
   cwd?: string | null;
   metadata?: Record<string, unknown> | null;
+  labels?: Record<string, string> | null;
+  model?: string | null;
+  runtimeInfo?: { model?: string | null } | null;
+  background?: boolean | null;
+  parentAgentId?: string | null;
 }
 
-type ProviderEntry = { provider?: unknown; models?: unknown; status?: unknown; enabled?: unknown } | null;
+type ProviderEntry = {
+  provider?: unknown;
+  models?: unknown;
+  modes?: unknown;
+  defaultModeId?: unknown;
+  status?: unknown;
+  enabled?: unknown;
+} | null;
 
 interface SnapshotModelLike {
   id?: unknown;
@@ -92,11 +106,12 @@ export interface AgentRefresh {
 export interface LiveAgent {
   displayName: string | null;
   projectName: string | null;
+  workspaceId: string | null;
 }
 
-/** A stored job plus the live session name and project Paseo shows for it. */
+/** A stored job plus the live session title and project Paseo shows for it. */
 export interface WaitingJob extends Job {
-  /** The inherited `title` is the session name Paseo displays, not the agent's first line. */
+  /** The inherited `title` is the session's own agent title, falling back to its workspace name. */
   projectName: string | null;
 }
 
@@ -144,12 +159,18 @@ const RETURN_SOURCE_USED = "The original session was used since the handoff";
 const RETURN_REPLACEMENT_GONE = "The replacement is gone";
 /** How long a handoff waits on Paseo for a provider's models while it holds the agent's claim. */
 const MODEL_LOOKUP_MS = 5_000;
+/** How long creating a replacement agent may hold the handoff before it is abandoned. */
+const CREATE_TIMEOUT_MS = 10_000;
+/** How long a pending claim with no replacement id may sit before a restart reaps it. */
+const CLAIM_TTL_MS = 2 * 60_000;
 /**
  * How long a handoff waits for usage reports. Paseo answers only once its slowest source has, so the
  * usual five seconds could leave every account unknown. The whole turn hook gets 30 seconds, which
  * also has to cover creating the replacement.
  */
 const HANDOFF_USAGE_MS = 15_000;
+/** How long a cached provider id list is reused for vendor-prefix usage matching. */
+const HOST_PROVIDERS_TTL_MS = 5 * 60_000;
 /** The session's name only labels the task, so a slow answer must not hold up the stop. */
 const TITLE_LOOKUP_MS = 2_000;
 const RETURN_SOURCE_UNKNOWN = "Could not verify whether the original session was used";
@@ -168,6 +189,8 @@ export interface TurnEvent {
     background?: boolean;
     /** Set on a sub-agent. Its parent owns the task, so it is never replaced by a handoff. */
     parentAgentId?: string | null;
+    /** Filled in by the engine; Paseo's turn event does not carry it. */
+    model?: string | null;
   };
   turnId: string | null;
   outcome:
@@ -197,6 +220,28 @@ const RECLAIM_RETRY_MS = 60_000;
 const resetsSoon = (reset: Date | null, now: Date): boolean =>
   reset !== null && reset.getTime() - now.getTime() <= RESET_SOON_MS;
 
+/** The model an agent runs, or null when it uses the provider's default or the host does not say. */
+const modelOf = (agent: AgentSnapshot | null | undefined): string | null =>
+  agent?.model ?? agent?.runtimeInfo?.model ?? null;
+
+/**
+ * A continue that may be moved up when quota comes back before the stated reset. Only the first try
+ * may: if the early signal was wrong, the stop it causes waits for the reset the provider states.
+ */
+const canComeEarly = (job: Job, now: Date): boolean =>
+  job.kind === "resume" &&
+  job.status === "pending" &&
+  !job.cause &&
+  !job.early &&
+  job.attempts === 0 &&
+  job.stoppedAt !== undefined &&
+  Date.parse(job.dueAt) > now.getTime() + MAX_JITTER_MS;
+
+const limitHit = (now: Date, model: string | null | undefined): Pick<Job, "stoppedAt" | "model"> => ({
+  stoppedAt: now.toISOString(),
+  ...(model ? { model } : {}),
+});
+
 const jitter = (): number => Math.floor(Math.random() * MAX_JITTER_MS);
 
 /** Logs never echo provider text: it can carry request, org or key context. */
@@ -208,12 +253,12 @@ const codeOf = (error: unknown): string => {
 };
 
 /**
- * Paseo displays a session by its workspace name; the agent title is text generated from the
- * first user message. Fall back to that title only when this host does not report a workspace.
+ * Sessions are named by their own agent title so multiple sessions in one workspace stay
+ * distinct. Fall back to the workspace name only when the agent itself has no title.
  */
-function sessionDisplayName(workspaceName: unknown, agentTitle: unknown): string | null {
-  for (const value of [workspaceName, agentTitle]) {
-    if (typeof value === "string" && value.trim()) return value;
+function sessionDisplayName(...candidates: unknown[]): string | null {
+  for (const value of candidates) {
+    if (typeof value === "string" && value.trim()) return value.trim();
   }
   return null;
 }
@@ -226,6 +271,8 @@ interface TurnContext {
   reasoning: number;
   /** The assistant message the turn ended on; null when anything else came after it. */
   ending: string | null;
+  /** When the turn's first item appeared, when the host reports times. */
+  startedAt: number | null;
 }
 
 interface TimelineItem {
@@ -292,7 +339,9 @@ export function createEngine(
   let queue: Promise<unknown> = Promise.resolve();
   let ticking = false;
   let dirty = false;
+  let accountsDirty = false;
   let usageCache: { at: number; usage: Map<string, UsageInfo> } | null = null;
+  let hostProvidersCache: { at: number; providers: Set<string> } | null = null;
   let loadedJobs: Promise<Job[]> | null = null;
   let loadedAccounts: Promise<Accounts> | null = null;
   let loadedHistory: Promise<HistoryEntry[]> | null = null;
@@ -309,6 +358,37 @@ export function createEngine(
   const reclaiming = new Set<string>();
   /** Handoff records already backfilled with the durable source marker in this process. */
   const marked = new Set<string>();
+  const listeners = new Set<() => void>();
+  const notify = (): void => {
+    for (const listener of listeners) {
+      try {
+        listener();
+      } catch {
+        // Subscriber errors must not break engine state transitions.
+      }
+    }
+  };
+  const subscribe = (listener: () => void): (() => void) => {
+    listeners.add(listener);
+    return () => {
+      listeners.delete(listener);
+    };
+  };
+  const saveAccounts = async (next: Accounts): Promise<void> => {
+    state.accounts = next;
+    await persistAccounts();
+    notify();
+  };
+  async function persistAccounts(): Promise<void> {
+    if (!state.accounts) return;
+    try {
+      await writeAccounts(state.accounts, store?.accounts);
+      accountsDirty = false;
+    } catch (error) {
+      accountsDirty = true;
+      console.error("[quota-relay] could not save accounts", codeOf(error));
+    }
+  }
 
   /** Usage sources are read through Paseo, cached briefly, and never allowed to block a handoff. */
   async function usageSnapshot(
@@ -333,15 +413,66 @@ export function createEngine(
     }
   }
 
-  async function applyAccountReconcile(usage: Map<string, UsageInfo> | null, now: Date): Promise<Accounts> {
+  /**
+   * Provider ids on this host, fetched only when a provider has no exact usage report key and may
+   * need vendor-prefix matching (such as `deepseek-harness-native` → `deepseek`).
+   */
+  async function hostProvidersFor(
+    api: Pick<EngineApi, "providers"> | undefined,
+    usage: Map<string, UsageInfo>,
+    providers: readonly string[],
+  ): Promise<Set<string> | null> {
+    if (providers.every((provider) => usage.has(provider))) return null;
+    if (hostProvidersCache && Date.now() - hostProvidersCache.at < HOST_PROVIDERS_TTL_MS) {
+      return hostProvidersCache.providers;
+    }
+    if (!api || typeof api.providers?.snapshot !== "function") return null;
+    const entries = await providerEntries(api);
+    if (!entries) return null;
+    const ids = new Set(entries.flatMap((entry) => (typeof entry?.provider === "string" ? [entry.provider] : [])));
+    hostProvidersCache = { at: Date.now(), providers: ids };
+    return ids;
+  }
+
+  /** Moves up waiting handoff returns for freed providers. Caller must already hold `serialize`. */
+  async function unlockReturnsLocked(providers: Iterable<string>, now: Date): Promise<boolean> {
+    const freed = new Set(providers);
+    if (freed.size === 0) return false;
+    let moved = false;
+    for (const job of await jobs()) {
+      if (
+        job.kind !== "handoff" ||
+        job.status !== "sent" ||
+        !freed.has(job.provider) ||
+        job.returnStoppedAt ||
+        !job.returnRetryAt
+      ) {
+        continue;
+      }
+      if (Date.parse(job.returnRetryAt) <= now.getTime()) continue;
+      job.returnRetryAt = now.toISOString();
+      moved = true;
+    }
+    if (moved) await saveJobs();
+    return moved;
+  }
+
+  async function applyAccountReconcile(
+    usage: Map<string, UsageInfo> | null,
+    now: Date,
+    hostProviders: ReadonlySet<string> | null = null,
+  ): Promise<Accounts> {
     return serialize(async () => {
       const current = await accounts();
-      const next = usage ? reconcileAccountsWithUsage(current, usage, now) : pruneAccounts(current, now);
+      const next = usage
+        ? reconcileAccountsWithUsage(current, usage, now, hostProviders)
+        : pruneAccounts(current, now);
       if (next !== current) {
-        state.accounts = next;
-        await writeAccounts(next, store?.accounts).catch((error) =>
-          console.error("[quota-relay] could not save accounts", codeOf(error)),
-        );
+        const cleared = Object.entries(current)
+          .filter(([provider, entry]) => !(provider in next) && Date.parse(entry.resetAt) > now.getTime())
+          .map(([provider]) => provider);
+        await saveAccounts(next);
+        if (cleared.length > 0) await unlockReturnsLocked(cleared, now);
       }
       return state.accounts ?? next;
     });
@@ -354,9 +485,10 @@ export function createEngine(
   ): Promise<Accounts> {
     const before = await accounts();
     if (Object.keys(before).length === 0) return before;
-    const hasFuture = Object.keys(pruneAccounts(before, now)).length > 0;
-    const usage = hasFuture && api ? await usageSnapshot(api, options) : null;
-    return applyAccountReconcile(usage, now);
+    const futureProviders = Object.keys(pruneAccounts(before, now));
+    const usage = futureProviders.length > 0 && api ? await usageSnapshot(api, options) : null;
+    const hostProviders = usage ? await hostProvidersFor(api, usage, futureProviders) : null;
+    return applyAccountReconcile(usage, now, hostProviders);
   }
 
   async function clearAccount(provider: string): Promise<boolean> {
@@ -364,11 +496,25 @@ export function createEngine(
       const current = await accounts();
       const next = dropAccount(current, provider);
       if (next === current) return false;
-      state.accounts = next;
+      const now = new Date();
       usageCache = null;
-      await writeAccounts(next, store?.accounts).catch((error) =>
-        console.error("[quota-relay] could not save accounts", codeOf(error)),
-      );
+      await saveAccounts(next);
+      let moved = false;
+      for (const job of await jobs()) {
+        if (
+          job.kind === "resume" &&
+          job.status === "pending" &&
+          !job.cause &&
+          job.provider === provider &&
+          Date.parse(job.dueAt) > now.getTime() + MAX_JITTER_MS
+        ) {
+          job.dueAt = new Date(now.getTime() + jitter()).toISOString();
+          job.early = true;
+          moved = true;
+        }
+      }
+      if (moved) await saveJobs();
+      await unlockReturnsLocked([provider], now);
       console.error(`[quota-relay] cleared cooldown for ${provider}`);
       return true;
     });
@@ -386,14 +532,22 @@ export function createEngine(
     if (state.jobs) return state.jobs;
     loadedJobs ??= readJobs(store?.jobs);
     const loaded = await loadedJobs;
-    state.jobs ??= loaded;
+    if (!state.jobs) {
+      const pruned = pruneJobs(loaded);
+      state.jobs = pruned;
+      if (pruned.length !== loaded.length) dirty = true;
+    }
     return state.jobs;
   };
   const accounts = async (): Promise<Accounts> => {
     if (state.accounts) return state.accounts;
     loadedAccounts ??= readAccounts(store?.accounts);
     const loaded = await loadedAccounts;
-    state.accounts ??= pruneAccounts(loaded, new Date());
+    if (!state.accounts) {
+      const pruned = pruneAccounts(loaded, new Date());
+      state.accounts = pruned;
+      if (pruned !== loaded) accountsDirty = true;
+    }
     return state.accounts;
   };
   // The file is read once, but the daemon can run for days: entries leave memory as they age, not
@@ -416,6 +570,7 @@ export function createEngine(
     try {
       await writeJobs(state.jobs, store?.jobs);
       dirty = false;
+      notify();
     } catch (error) {
       dirty = true;
       console.error("[quota-relay] could not save jobs", codeOf(error));
@@ -426,20 +581,55 @@ export function createEngine(
     try {
       const prior = await history();
       state.history = await appendHistory([entry, ...prior], store?.history);
+      notify();
     } catch (error) {
       console.error("[quota-relay] could not save history", codeOf(error));
     }
   };
 
+  const hasActiveHandoffMarker = async (api: EngineApi, agentId: string, marker: unknown): Promise<boolean> => {
+    if (marker === undefined || marker === null) return false;
+    if (typeof marker === "string") {
+      const replacement = await withTimeout(api.agents.ref(marker).refresh(), TITLE_LOOKUP_MS, "refresh").catch(() => null);
+      if (replacement?.agent?.archivedAt) {
+        await api.agents.ref(agentId).setMetadata?.({ [HANDED_OFF_KEY]: null }).catch(() => undefined);
+        marked.delete(agentId);
+        return false;
+      }
+    }
+    return true;
+  };
+
   /**
-   * Whether this agent's task already moved to a replacement. The jobs file is the live record;
-   * the metadata marker survives the record's retention and a dismissed handoff row. Both must be
-   * checked: a later turn on the source must never resume it beside the replacement.
+   * Whether this agent's task already moved to an active replacement. The jobs file is the live
+   * record; the metadata marker survives retention and dismissed rows while the replacement is
+   * still active. Once that replacement is explicitly archived, clear the marker so the original
+   * session can be relayed again.
    */
-  const handedOff = async (agent: TurnEvent["agent"]): Promise<boolean> => {
-    const marker = agent.metadata?.[HANDED_OFF_KEY];
-    if (marker !== undefined && marker !== null) return true;
-    return (await jobs()).some((entry) => entry.agentId === agent.id && entry.kind === "handoff");
+  const handedOff = async (api: EngineApi, agent: TurnEvent["agent"]): Promise<boolean> => {
+    const current = await jobs();
+    const row = current.find((entry) => entry.agentId === agent.id && entry.kind === "handoff");
+    if (row) {
+      if (row.reviewedAt) {
+        // The original already reviewed the replacement; it owns the task again even if archiving
+        // the idle replacement is still retrying. Try once to finish the archive, then let stops
+        // on the original proceed instead of parking it forever.
+        await reclaim(api, row);
+        await api.agents.ref(agent.id).setMetadata?.({ [HANDED_OFF_KEY]: null }).catch(() => undefined);
+        marked.delete(agent.id);
+        return false;
+      }
+      if (stalePendingClaim(row, new Date())) {
+        await dropRows(agent.id, (entry) => entry.kind === "handoff" && entry.status === "pending" && entry.handoffAgentId === null);
+        return false;
+      }
+      if (await replacementChainDead(api, row, current)) {
+        await releaseDeadHandoff(api, row);
+        return false;
+      }
+      return true;
+    }
+    return hasActiveHandoffMarker(api, agent.id, agent.metadata?.[HANDED_OFF_KEY]);
   };
 
   /** Removes matching rows for one agent while keeping the rest, such as its handoff record. */
@@ -447,11 +637,11 @@ export function createEngine(
    * Removes matching rows. With a reason, a scheduled continue that will now never be sent is
    * logged and kept in history, so a resume that did not happen can be traced afterwards.
    */
-  const dropRows = async (
+  async function dropRows(
     agentId: string,
     match: (job: Job) => boolean,
     why?: { reason: string; outcome?: "cancelled" | "gave-up" },
-  ): Promise<void> => {
+  ): Promise<void> {
     await serialize(async () => {
       const current = await jobs();
       const dropped = current.filter((entry) => entry.agentId === agentId && match(entry));
@@ -470,11 +660,11 @@ export function createEngine(
         detail: why.reason,
       });
     });
-  };
+  }
 
   /** The turn's own items. Reads one whole turn and keeps it only when it is this turn. */
   async function readTurn(api: EngineApi, agentId: string, turnId: string | null): Promise<TurnContext> {
-    const context: TurnContext = { user: [], assistant: [], errors: [], toolCalls: 0, reasoning: 0, ending: null };
+    const context: TurnContext = { user: [], assistant: [], errors: [], toolCalls: 0, reasoning: 0, ending: null, startedAt: null };
     if (!turnId) return context;
     let introduced = false;
     try {
@@ -484,6 +674,8 @@ export function createEngine(
         if (!item) continue;
         // Older payloads omit turnId; a payload that names another turn is stale and skipped.
         if (typeof item.turnId === "string" && item.turnId !== turnId) continue;
+        const at = typeof item.timestamp === "string" ? Date.parse(item.timestamp) : Number.NaN;
+        if (Number.isFinite(at) && (context.startedAt === null || at < context.startedAt)) context.startedAt = at;
         if (item.type === "assistant_message" && typeof item.text === "string") {
           const text = item.text.trim();
           if (text && !item.text.startsWith(SYSTEM_ERROR_PREFIX)) {
@@ -537,11 +729,16 @@ export function createEngine(
     });
   }
 
-  async function briefContext(api: EngineApi, event: TurnEvent, turn: TurnContext): Promise<{ requests: string[]; files: string[] }> {
+  async function briefContext(
+    api: EngineApi,
+    event: TurnEvent,
+    turn: TurnContext,
+  ): Promise<{ requests: string[]; files: string[]; lastAssistant: string | null }> {
     const isUser = (text: string) => !isSyntheticUserMessage(text);
 
     let own = turn.user;
     const files = new Set<string>();
+    let lastAssistant: string | null = null;
     try {
       const timeline = api.agents.ref(event.agent.id).timeline;
       const requestsIn = (entries: unknown[]): string[] =>
@@ -550,14 +747,25 @@ export function createEngine(
           if (item?.type === "user_message" && typeof item.text === "string" && isUser(item.text)) return [item.text];
           return answersIn(item);
         });
-      const recent = (await timeline.refetch({ direction: "tail", limit: REQUEST_SCAN_ENTRIES }))?.entries ?? [];
+      const recent =
+        (await withTimeout(timeline.refetch({ direction: "tail", limit: REQUEST_SCAN_ENTRIES }), MODEL_LOOKUP_MS, "timeline"))
+          ?.entries ?? [];
       for (const entry of recent) {
-        const path = editedPath(timelineItem(entry));
+        const item = timelineItem(entry);
+        const path = editedPath(item);
         if (path) files.add(path);
+        if (
+          item?.type === "assistant_message" &&
+          typeof item.text === "string" &&
+          item.text.trim() &&
+          !item.text.startsWith(SYSTEM_ERROR_PREFIX)
+        ) {
+          lastAssistant = item.text;
+        }
       }
       let scanned = requestsIn(recent);
       if (scanned.length > 0) own = scanned;
-      if (scanned.length < MAX_REQUESTS && recent.length >= REQUEST_SCAN_ENTRIES) {
+      if (recent.length >= REQUEST_SCAN_ENTRIES) {
         const older = await withTimeout(
           timeline.refetch({ direction: "tail", limit: REQUEST_DEEP_SCAN_ENTRIES }),
           MODEL_LOOKUP_MS,
@@ -572,7 +780,7 @@ export function createEngine(
 
     const carried = event.agent.metadata?.[REQUESTS_KEY];
     const inherited = Array.isArray(carried) ? carried.filter((text): text is string => typeof text === "string") : [];
-    return { requests: [...inherited, ...own.filter(isUser)], files: [...files].slice(-MAX_BRIEF_FILES) };
+    return { requests: [...inherited, ...own.filter(isUser)], files: [...files].slice(-MAX_BRIEF_FILES), lastAssistant };
   }
 
   /**
@@ -623,6 +831,41 @@ export function createEngine(
   }
 
   /**
+   * Drops an agent mode the provider does not offer, so a replacement starts at the provider's
+   * default instead of failing to start. Providers that do not report modes keep the chosen id.
+   */
+  function withMode(target: FallbackTarget, entry: ProviderEntry): FallbackTarget {
+    if (!target.mode || !entry || !Array.isArray(entry.modes)) return target;
+    const offered = entry.modes.some(
+      (mode) => Boolean(mode && typeof mode === "object" && (mode as { id?: unknown }).id === target.mode),
+    );
+    if (offered) return target;
+    console.error(`[quota-relay] ${targetSelector(target)} has no mode "${target.mode}"; using the provider default`);
+    const { mode: _mode, ...rest } = target;
+    return rest;
+  }
+
+  async function resolveMode(
+    api: EngineApi,
+    target: FallbackTarget,
+    entry: ProviderEntry,
+  ): Promise<FallbackTarget> {
+    if (!target.mode) return target;
+    let resolvedEntry = entry;
+    if ((!resolvedEntry || !Array.isArray(resolvedEntry.modes)) && api.providers?.listModes) {
+      try {
+        const result = await withTimeout(api.providers.listModes(target.provider), MODEL_LOOKUP_MS, "listModes");
+        if (result && Array.isArray(result.modes)) {
+          resolvedEntry = { ...(resolvedEntry ?? { provider: target.provider }), modes: result.modes };
+        }
+      } catch (error) {
+        console.error(`[quota-relay] could not list modes for ${target.provider}`, codeOf(error));
+      }
+    }
+    return withMode(target, resolvedEntry);
+  }
+
+  /**
    * Paseo's agent create requires a `provider/model` selector. A chain entry that names only a
    * provider ("default model") is resolved through the provider snapshot or model list. Hosts in
    * tests that expose no provider catalog keep the historical bare provider value.
@@ -632,8 +875,9 @@ export function createEngine(
     target: FallbackTarget,
     entries: ProviderEntry[] | null,
   ): Promise<FallbackTarget | null> {
-    const listed = entries?.find((entry) => entry?.provider === target.provider)?.models;
-    if (target.model) return withThinking(target, listed);
+    const entry = entries?.find((item) => item?.provider === target.provider) ?? null;
+    const listed = entry?.models;
+    if (target.model) return resolveMode(api, withThinking(target, listed), entry);
     const providers = api.providers;
     if (!providers || (typeof providers.snapshot !== "function" && typeof providers.listModels !== "function")) {
       return target;
@@ -653,11 +897,11 @@ export function createEngine(
       console.error(`[quota-relay] no model available for ${target.provider}; skipping it`);
       return null;
     }
-    return withThinking({ ...target, model }, models);
+    return resolveMode(api, withThinking({ ...target, model }, models), entry);
   }
 
   /** Paseo's providers on this host, or null when they cannot be read. */
-  async function providerEntries(api: EngineApi): Promise<ProviderEntry[] | null> {
+  async function providerEntries(api: Pick<EngineApi, "providers">): Promise<ProviderEntry[] | null> {
     if (typeof api.providers?.snapshot !== "function") return null;
     try {
       const snapshot = await withTimeout(api.providers.snapshot({}), MODEL_LOOKUP_MS, "snapshot");
@@ -669,14 +913,14 @@ export function createEngine(
   }
 
   /**
-   * The turn event's title can be empty or the text Paseo generated from the first message. Label
-   * the task with the session name the user sees instead.
+   * The turn event's title can be empty or stale after a rename. Label the task with the agent's
+   * live title, falling back to the event title and then the workspace name when untitled.
    */
   async function withSessionName(api: EngineApi, event: TurnEvent): Promise<TurnEvent> {
     try {
       const live = await withTimeout(api.agents.ref(event.agent.id).refresh(), TITLE_LOOKUP_MS, "refresh");
-      const title = sessionDisplayName(live?.project?.workspaceName, event.agent.title ?? live?.agent?.title);
-      return { ...event, agent: { ...event.agent, title } };
+      const title = sessionDisplayName(live?.agent?.title, event.agent.title, live?.project?.workspaceName);
+      return { ...event, agent: { ...event.agent, title, model: modelOf(live?.agent) } };
     } catch (error) {
       console.error(`[quota-relay] could not read the name of ${event.agent.id}`, codeOf(error));
       return event;
@@ -689,6 +933,7 @@ export function createEngine(
     settings: Settings,
     turn: TurnContext,
     hop: number,
+    manual?: { targets: FallbackTarget[] | null },
   ): Promise<HandoffResult> {
     const chain = parseChain(settings.fallbackChain);
     const now = new Date();
@@ -696,10 +941,35 @@ export function createEngine(
       usageSnapshot(api, { timeoutMs: HANDOFF_USAGE_MS }).then((read) => read ?? new Map<string, UsageInfo>()),
       providerEntries(api),
     ]);
-    const free = await applyAccountReconcile(usage, now);
-    const candidates: FallbackTarget[] = [];
+    const hostProviders = entries
+      ? new Set(entries.flatMap((entry) => (typeof entry?.provider === "string" ? [entry.provider] : [])))
+      : null;
+    if (hostProviders) hostProvidersCache = { at: Date.now(), providers: hostProviders };
+    const free = await applyAccountReconcile(usage, now, hostProviders);
+    const explicit = manual?.targets ?? null;
+    const autoDiscover = Boolean(manual && !explicit && chain.length === 0);
+    const rawCandidates = explicit
+      ? explicit
+      : chain.length > 0
+        ? candidateTargets(chain, event.agent.provider)
+        : autoDiscover
+          ? (entries ?? [])
+              .filter(
+                (entry): entry is { provider: string; models?: unknown; status?: unknown; enabled?: unknown } =>
+                  typeof entry?.provider === "string" &&
+                  entry.provider !== event.agent.provider &&
+                  entry.enabled !== false &&
+                  entry.status === "ready",
+              )
+              .map((entry) => ({ provider: entry.provider, model: null }))
+          : [];
+    const resolvable: FallbackTarget[] = [];
     const skipped: string[] = [];
-    for (const candidate of candidateTargets(chain, event.agent.provider)) {
+    for (const candidate of rawCandidates) {
+      if (explicit) {
+        resolvable.push(candidate);
+        continue;
+      }
       const entry = entries?.find((item) => item?.provider === candidate.provider);
       if (isCooling(free, candidate.provider, now)) {
         skipped.push(`${targetSelector(candidate)} is out of quota`);
@@ -707,27 +977,27 @@ export function createEngine(
         skipped.push(`${targetSelector(candidate)} is not available`);
       } else {
         // The model comes first: one provider can meter its models separately.
-        const resolved = await resolveTarget(api, candidate, entries);
-        if (resolved) candidates.push(resolved);
+        resolvable.push(candidate);
       }
     }
-    const hostProviders = entries
-      ? new Set(entries.flatMap((entry) => (typeof entry?.provider === "string" ? [entry.provider] : [])))
-      : null;
+    const candidates = (
+      await Promise.all(resolvable.map((candidate) => resolveTarget(api, candidate, entries)))
+    ).filter((target): target is FallbackTarget => target !== null);
     const cameFrom = event.agent.metadata?.[FROM_KEY];
-    const ranked = rankTargets(candidates, usage, {
-      hostProviders,
-      now,
-      mostQuotaFirst: settings.rebalance,
-      cameFrom: typeof cameFrom === "string" ? cameFrom : null,
-    });
-    const target = ranked.eligible[0] ?? null;
-    if (!target) {
+    const ranked = explicit
+      ? { eligible: candidates, skipped: [] }
+      : rankTargets(candidates, usage, {
+          hostProviders,
+          now,
+          mostQuotaFirst: settings.rebalance || autoDiscover,
+          cameFrom: typeof cameFrom === "string" ? cameFrom : null,
+        });
+    if (ranked.eligible.length === 0) {
       const why = [...skipped, ...ranked.skipped].join("; ") || "no other account is listed";
       console.error(`[quota-relay] ${event.agent.id} stays on its account: ${why}`);
     }
     const workspaceId = event.agent.workspaceId ?? null;
-    if (!target || !api.workspaces || !workspaceId) return { kind: "failed" };
+    if (ranked.eligible.length === 0 || !api.workspaces || !workspaceId) return { kind: "failed" };
 
     const context = await briefContext(api, event, turn);
     const requests = briefRequests(context.requests);
@@ -740,45 +1010,69 @@ export function createEngine(
       files: context.files,
       // Off by default: the replacement may be a different vendor, and assistant text can
       // contain anything the agent read. The brief tells it to inspect the working tree instead.
-      lastAssistant: settings.handoffIncludeLastMessage ? turn.assistant.at(-1) ?? null : null,
+      lastAssistant: settings.handoffIncludeLastMessage ? lastRealAssistant(turn.assistant) ?? context.lastAssistant : null,
       conversationAgentId: settings.handoffReadConversation ? event.agent.id : null,
+      reason: manual ? "manual" : "limit",
     });
 
-    let created: { id?: unknown } | null = null;
-    const rawTitle = `${event.agent.title ?? "Untitled"} → ${target.provider}`;
-    const title = rawTitle.length > MAX_AGENT_TITLE_CHARS ? rawTitle.slice(0, MAX_AGENT_TITLE_CHARS - 1).trimEnd() + "…" : rawTitle;
-    try {
-      created = await api.workspaces.ref(workspaceId).agents.create({
-        // A retried hook for the same stop must not start a second replacement.
-        idempotencyKey: `quota-relay:${event.agent.id}:${event.turnId ?? now.toISOString()}`,
-        config: {
-          provider: targetSelector(target),
-          ...(target.thinking ? { thinkingOptionId: target.thinking } : {}),
-        },
-        prompt,
-        title,
-        metadata: {
-          [ORIGIN_KEY]: event.agent.id,
-          [HOP_KEY]: hop + 1,
-          [FROM_KEY]: event.agent.provider,
-          // The replacement's own first message is the brief, so the next hop reads the requests here.
-          [REQUESTS_KEY]: requests,
-        },
-      });
-    } catch (error) {
-      console.error(`[quota-relay] could not hand off to ${targetSelector(target)}`, codeOf(error));
-      return { kind: "failed" };
-    }
+    const base = event.agent.title ?? "Untitled";
+    const turnKey = event.turnId ?? now.toISOString();
+    for (let index = 0; index < ranked.eligible.length; index += 1) {
+      const target = ranked.eligible[index];
+      const suffix = ` → ${target.provider}`;
+      const maxBase = Math.max(1, MAX_AGENT_TITLE_CHARS - suffix.length);
+      const clippedBase = base.length > maxBase ? `${base.slice(0, maxBase - 1).trimEnd()}…` : base;
+      const rawTitle = `${clippedBase}${suffix}`;
+      const title = rawTitle.length > MAX_AGENT_TITLE_CHARS ? `${rawTitle.slice(0, MAX_AGENT_TITLE_CHARS - 1).trimEnd()}…` : rawTitle;
+      let created: { id?: unknown } | null = null;
+      try {
+        created = await withTimeout(
+          api.workspaces.ref(workspaceId).agents.create({
+            // A retried hook for the same stop must not start a second replacement.
+            idempotencyKey:
+              index === 0
+                ? `quota-relay:${event.agent.id}:${turnKey}`
+                : `quota-relay:${event.agent.id}:${turnKey}:${targetSelector(target)}`,
+            config: {
+              provider: targetSelector(target),
+              ...(target.thinking ? { thinkingOptionId: target.thinking } : {}),
+              ...(target.mode ? { modeId: target.mode } : {}),
+            },
+            prompt,
+            title,
+            metadata: {
+              [ORIGIN_KEY]: event.agent.id,
+              [HOP_KEY]: hop + 1,
+              [FROM_KEY]: event.agent.provider,
+              // The replacement's own first message is the brief, so the next hop reads the requests here.
+              [REQUESTS_KEY]: requests,
+            },
+          }),
+          CREATE_TIMEOUT_MS,
+          "agents.create",
+        );
+      } catch (error) {
+        if ((error as { code?: unknown })?.code === "TIMEOUT") {
+          // The host may still finish creating this agent. Trying another target would start a
+          // second replacement for one stop, so leave the handoff ambiguous for the user to check.
+          console.error(`[quota-relay] handoff to ${targetSelector(target)} timed out; leaving it ambiguous`);
+          return { kind: "ambiguous", target };
+        }
+        console.error(`[quota-relay] could not hand off to ${targetSelector(target)}`, codeOf(error));
+        continue;
+      }
 
-    const id = created && typeof created === "object" && typeof created.id === "string" ? created.id : null;
-    if (!id) {
-      // The agent may exist without an id we can record; scheduling a resume as well would put
-      // two agents on one task, so stop here and let the user look.
-      console.error(`[quota-relay] handoff to ${targetSelector(target)} returned no agent id`);
-      return { kind: "ambiguous", target };
+      const id = created && typeof created === "object" && typeof created.id === "string" ? created.id : null;
+      if (!id) {
+        // The agent may exist without an id we can record; scheduling a resume as well would put
+        // two agents on one task, so stop here and let the user look.
+        console.error(`[quota-relay] handoff to ${targetSelector(target)} returned no agent id`);
+        return { kind: "ambiguous", target };
+      }
+      console.error(`[quota-relay] handed ${event.agent.id} off to ${targetSelector(target)} as ${id}`);
+      return { kind: "ok", id, target };
     }
-    console.error(`[quota-relay] handed ${event.agent.id} off to ${targetSelector(target)} as ${id}`);
-    return { kind: "ok", id, target };
+    return { kind: "failed" };
   }
 
   /** When to continue: the stated reset, a short wait for a blip, the account's own cooldown, or a fixed delay. */
@@ -791,6 +1085,94 @@ export function createEngine(
     const own = coolingUntil(free, provider, now);
     if (own) return own;
     return new Date(now.getTime() + FALLBACK_DELAY_MS);
+  }
+
+  /** Moves matching continues up to now, because their quota came back before the stated reset. */
+  async function bringForward(match: (job: Job) => boolean, now: Date, why: string): Promise<void> {
+    await serialize(async () => {
+      let moved = false;
+      for (const job of await jobs()) {
+        if (!canComeEarly(job, now) || !match(job)) continue;
+        job.dueAt = new Date(now.getTime() + jitter()).toISOString();
+        job.early = true;
+        moved = true;
+        console.error(`[quota-relay] ${job.provider} has quota before its stated reset (${why}); continuing ${job.agentId}`);
+      }
+      if (moved) await saveJobs();
+    });
+  }
+
+  /**
+   * Watches the accounts of waiting agents in Paseo's usage data. Only a change from used up to quota
+   * left counts: a limit the data does not show would otherwise look free from the start.
+   */
+  async function checkEarlyResets(api: EngineApi, now: Date): Promise<void> {
+    const waiting = (await jobs()).filter((job) => canComeEarly(job, now));
+    if (waiting.length === 0) return;
+    const usage = await usageSnapshot(api, { maxAgeMs: 60_000, timeoutMs: 3_000 });
+    if (!usage) return;
+    const hostProviders = await hostProvidersFor(api, usage, waiting.map((job) => job.provider));
+    const quotaOf = (job: Job) =>
+      targetHeadroom(
+        usage,
+        { provider: job.provider, model: job.model ?? null },
+        { hostProviders, now, assumeResetElapsed: false },
+      ).state;
+    const freshRoomReport = (job: Job): boolean => {
+      const info = reportFor(usage, job.provider, hostProviders);
+      const ownMs = info?.ownFetchedAt ? Date.parse(info.ownFetchedAt) : Number.NaN;
+      const stoppedMs = job.stoppedAt ? Date.parse(job.stoppedAt) : Number.NaN;
+      return !Number.isFinite(ownMs) || !Number.isFinite(stoppedMs) || ownMs > stoppedMs;
+    };
+    const spent = waiting.filter((job) => !job.seenSpent && quotaOf(job) === "spent");
+    if (spent.length > 0) {
+      await serialize(async () => {
+        const ids = new Set(spent.map((job) => job.agentId));
+        for (const job of await jobs()) if (ids.has(job.agentId) && canComeEarly(job, now)) job.seenSpent = true;
+        await saveJobs();
+      });
+    }
+    await bringForward(
+      (job) => job.seenSpent === true && quotaOf(job) === "room" && freshRoomReport(job),
+      now,
+      "usage data",
+    );
+  }
+
+  /** A completed turn shows its account has quota: clears the cooldown and frees waiting agents. */
+  async function quotaWorks(api: EngineApi, event: TurnEvent, turn: TurnContext, now: Date): Promise<void> {
+    const provider = event.agent.provider;
+    const cooling = (await accounts())[provider];
+    const waiting = (await jobs()).some((job) => job.provider === provider && canComeEarly(job, now));
+    if (!(cooling && isCooling({ [provider]: cooling }, provider, now)) && !waiting) return;
+    const refreshed = await withTimeout(api.agents.ref(event.agent.id).refresh(), TITLE_LOOKUP_MS, "refresh").catch(() => null);
+    const model = modelOf(refreshed?.agent);
+    // A turn already running when the limit hit can still finish; that proves nothing.
+    const startedAfter = (at: string): boolean => turn.startedAt !== null && turn.startedAt > Date.parse(at);
+
+    await serialize(async () => {
+      const current = await accounts();
+      const cooldown = current[provider];
+      if (!cooldown || separateQuota(provider, cooldown.model, model)) return;
+      if (cooldown.model && !sharesQuota(provider, cooldown.model, model)) return;
+      if (turn.startedAt !== null && !startedAfter(cooldown.updatedAt)) return;
+      const next = dropAccount(current, provider);
+      usageCache = null;
+      await saveAccounts(next);
+      await unlockReturnsLocked([provider], now);
+      console.error(`[quota-relay] cleared cooldown for ${provider}: turn completed`);
+    });
+    // Without knowing the model, the finished turn may have used other quota.
+    if (!refreshed?.agent) return;
+    await bringForward(
+      (job) =>
+        job.provider === provider &&
+        job.agentId !== event.agent.id &&
+        sharesQuota(provider, job.model, model) &&
+        startedAfter(job.stoppedAt as string),
+      now,
+      "another agent finished a turn",
+    );
   }
 
   /** The replacement agents a handoff chain produced, in order. A missing row ends the walk. */
@@ -807,6 +1189,70 @@ export function createEngine(
     return ids;
   }
 
+  /** True when another handoff row produced this job's agent as a replacement further down a chain. */
+  function isIntermediateHandoff(job: Job, current: Job[]): boolean {
+    return current.some(
+      (entry) =>
+        entry.kind === "handoff" &&
+        entry.agentId !== job.agentId &&
+        replacementChain(entry, current).includes(job.agentId),
+    );
+  }
+
+  /** True when an ancestor handoff is actively reviewing (or awaiting archive for) this replacement. */
+  function underActiveReview(agentId: string, current: Job[]): boolean {
+    return current.some(
+      (entry) =>
+        entry.kind === "handoff" &&
+        entry.returnedAt !== null &&
+        !entry.returnRetryAt &&
+        replacementChain(entry, current).includes(agentId),
+    );
+  }
+
+  /** True when every replacement in a handoff's chain is archived or gone. */
+  async function replacementChainDead(api: EngineApi, job: Job, current: Job[]): Promise<boolean> {
+    if (!job.handoffAgentId) return false;
+    const chain = replacementChain(job, current);
+    if (chain.length === 0) return false;
+    for (const id of chain) {
+      let refreshed: AgentRefresh | null = null;
+      try {
+        refreshed = await withTimeout(api.agents.ref(id).refresh(), TITLE_LOOKUP_MS, "refresh");
+      } catch (error) {
+        console.error(`[quota-relay] could not check replacement ${id}`, codeOf(error));
+        return false;
+      }
+      const agent = refreshed?.agent ?? null;
+      if (agent && !agent.archivedAt) return false;
+    }
+    return true;
+  }
+
+  /** True for an old pending intent whose in-process create is no longer running. */
+  function stalePendingClaim(job: Job, now: Date): boolean {
+    if (job.kind !== "handoff" || job.status !== "pending" || job.handoffAgentId !== null) return false;
+    if (moving.has(job.agentId)) return false;
+    const claimedAt = Date.parse(job.dueAt);
+    return Number.isFinite(claimedAt) && now.getTime() - claimedAt > CLAIM_TTL_MS;
+  }
+
+  /** Drops a handoff whose replacements are all archived and clears the source's durable marker. */
+  async function releaseDeadHandoff(api: EngineApi, job: Job): Promise<void> {
+    await dropRows(job.agentId, (entry) => entry.kind === "handoff");
+    await api.agents.ref(job.agentId).setMetadata?.({ [HANDED_OFF_KEY]: null }).catch(() => undefined);
+    marked.delete(job.agentId);
+    console.error(`[quota-relay] replacement for ${job.agentId} is archived; unlocked the source`);
+  }
+
+  function lastRealAssistant(messages: readonly string[]): string | null {
+    for (let index = messages.length - 1; index >= 0; index -= 1) {
+      const text = messages[index];
+      if (text.trim() && !text.startsWith(SYSTEM_ERROR_PREFIX)) return text;
+    }
+    return null;
+  }
+
   /** The files the replacement edited and, only when the user opted in, its last message. */
   async function replacementContext(
     api: EngineApi,
@@ -820,7 +1266,12 @@ export function createEngine(
         const item = timelineItem(entry);
         const path = editedPath(item);
         if (path) files.add(path);
-        if (item?.type === "assistant_message" && typeof item.text === "string" && item.text.trim()) {
+        if (
+          item?.type === "assistant_message" &&
+          typeof item.text === "string" &&
+          item.text.trim() &&
+          !item.text.startsWith(SYSTEM_ERROR_PREFIX)
+        ) {
           lastAssistant = item.text;
         }
       }
@@ -905,6 +1356,79 @@ export function createEngine(
   }
 
   /**
+   * When a replacement hits a subscription limit and the root original session already has quota
+   * back, return straight to the original instead of spawning a redundant hop-2 agent (or waiting
+   * out the replacement's cooldown). Returns true only when the return prompt was sent.
+   */
+  async function directReturnOnReplacementLimit(
+    api: EngineApi,
+    agentId: string,
+    settings: Settings,
+    now: Date,
+  ): Promise<boolean> {
+    const current = await jobs();
+    const root = current.find(
+      (entry) =>
+        entry.kind === "handoff" &&
+        entry.status === "sent" &&
+        entry.handoffAgentId !== null &&
+        !entry.returnStoppedAt &&
+        !entry.reviewedAt &&
+        (entry.returnedAt === null || Boolean(entry.returnRetryAt)) &&
+        !isIntermediateHandoff(entry, current) &&
+        replacementChain(entry, current).at(-1) === agentId,
+    );
+    if (!root) return false;
+
+    if (coolingUntil(await accounts(), root.provider, now)) {
+      await reconcileCoolingAccounts(api, now, { maxAgeMs: 15_000, timeoutMs: 3_000 });
+    }
+    const liveRoot = (await jobs()).find(
+      (entry) => entry.agentId === root.agentId && entry.kind === "handoff",
+    );
+    if (
+      !liveRoot ||
+      liveRoot.returnStoppedAt ||
+      liveRoot.reviewedAt ||
+      (liveRoot.returnedAt !== null && !liveRoot.returnRetryAt)
+    ) {
+      return false;
+    }
+    if (liveRoot.returnRetryAt && Date.parse(liveRoot.returnRetryAt) > now.getTime()) return false;
+    if (coolingUntil(await accounts(), liveRoot.provider, now)) return false;
+
+    if (api.providers?.listUsage) {
+      const usage = await usageSnapshot(api, { maxAgeMs: 60_000, timeoutMs: 3_000 });
+      if (usage) {
+        const hostProviders = await hostProvidersFor(api, usage, [liveRoot.provider]);
+        if (
+          targetHeadroom(
+            usage,
+            { provider: liveRoot.provider, model: liveRoot.model ?? null },
+            { hostProviders, now },
+          ).state === "spent"
+        ) {
+          return false;
+        }
+      }
+    }
+
+    const returned = await sendReturn(api, liveRoot, settings, now);
+    if (returned.ok) {
+      await dropRows(agentId, (entry) => entry.kind !== "handoff");
+      return true;
+    }
+    if (returned.error === RETURN_SOURCE_USED) {
+      await stopAutomaticReturns(liveRoot.agentId, "the original session was used since the handoff", now);
+    } else if (returned.error === RETURN_SOURCE_UNKNOWN) {
+      await deferAutomaticReturn(liveRoot, now);
+    } else if (returned.error === RETURN_SOURCE_GONE) {
+      await dropRows(liveRoot.agentId, (entry) => entry.kind === "handoff");
+    }
+    return false;
+  }
+
+  /**
    * Sends the original session back to its task after the account has quota again. The original
    * gets a brief about the replacement's work; its next completed turn archives the chain. A
    * refusal is not an error to the user: the tick retries until the account and agents are ready.
@@ -949,7 +1473,7 @@ export function createEngine(
 
     let source: AgentRefresh | null = null;
     try {
-      source = await api.agents.ref(job.agentId).refresh();
+      source = await withTimeout(api.agents.ref(job.agentId).refresh(), TITLE_LOOKUP_MS, "refresh");
     } catch (error) {
       console.error(`[quota-relay] could not refresh the source ${job.agentId}`, codeOf(error));
       return { ok: false, error: "Could not read the original agent" };
@@ -995,7 +1519,7 @@ export function createEngine(
     for (const id of chain) {
       let refreshed: AgentRefresh | null = null;
       try {
-        refreshed = await api.agents.ref(id).refresh();
+        refreshed = await withTimeout(api.agents.ref(id).refresh(), TITLE_LOOKUP_MS, "refresh");
       } catch (error) {
         console.error(`[quota-relay] could not refresh the replacement ${id}`, codeOf(error));
         return { ok: false, error: "Could not read the replacement" };
@@ -1031,18 +1555,37 @@ export function createEngine(
       return { ok: false, error: "The handoff record changed" };
     }
 
-    try {
-      await api.agents.ref(job.agentId).send(prompt);
-    } catch (error) {
-      console.error(`[quota-relay] could not return ${job.agentId} to its task`, codeOf(error));
-      return { ok: false, error: `Could not send (${codeOf(error)})` };
-    }
-
-    await serialize(async () => {
+    const liveTitle = sessionDisplayName(sourceAgent.title, source?.project?.workspaceName);
+    // Record the return before sending: a fast review turn can fire before send() resolves, and its
+    // turn hook must recognize it as the return rather than an ordinary turn.
+    const reviewSentAt = now.toISOString();
+    let rollback: {
+      returnedAt: string | null;
+      returnRetryAt: string | null;
+      returnAttempts: number | undefined;
+      returnStoppedAt: string | null;
+      title: string | null;
+    } | null = null;
+    const marked = await serialize(async () => {
       const list = await jobs();
       const target = list.find((entry) => entry.agentId === job.agentId && entry.kind === "handoff");
-      if (!target) return;
-      target.returnedAt = now.toISOString();
+      if (
+        !target ||
+        target.returnedAt !== job.returnedAt ||
+        (target.returnRetryAt ?? null) !== (job.returnRetryAt ?? null) ||
+        target.handoffAgentId !== job.handoffAgentId
+      ) {
+        return false;
+      }
+      rollback = {
+        returnedAt: target.returnedAt,
+        returnRetryAt: target.returnRetryAt ?? null,
+        returnAttempts: target.returnAttempts,
+        returnStoppedAt: target.returnStoppedAt ?? null,
+        title: target.title,
+      };
+      if (liveTitle && target.title !== liveTitle) target.title = liveTitle;
+      target.returnedAt = reviewSentAt;
       target.returnRetryAt = null;
       // A manual Return is the user taking the return back into their hands: start counting anew.
       if (manual) {
@@ -1050,8 +1593,46 @@ export function createEngine(
         target.returnStoppedAt = null;
       }
       await saveJobs();
+      return true;
+    });
+    if (!marked) return { ok: false, error: "The handoff record changed" };
+
+    try {
+      await api.agents.ref(job.agentId).send(prompt);
+    } catch (error) {
+      console.error(`[quota-relay] could not return ${job.agentId} to its task`, codeOf(error));
+      const prior = rollback as {
+        returnedAt: string | null;
+        returnRetryAt: string | null;
+        returnAttempts: number | undefined;
+        returnStoppedAt: string | null;
+        title: string | null;
+      } | null;
+      await serialize(async () => {
+        const list = await jobs();
+        const target = list.find((entry) => entry.agentId === job.agentId && entry.kind === "handoff");
+        if (!target || target.returnedAt !== reviewSentAt || target.returnRetryAt || target.reviewedAt) return;
+        if (prior) {
+          target.returnedAt = prior.returnedAt;
+          target.returnRetryAt = prior.returnRetryAt;
+          target.returnAttempts = prior.returnAttempts;
+          target.returnStoppedAt = prior.returnStoppedAt;
+          target.title = prior.title;
+        }
+        await saveJobs();
+      }).catch(() => undefined);
+      return { ok: false, error: `Could not send (${codeOf(error)})` };
+    }
+
+    await serialize(async () => {
+      const list = await jobs();
+      const target = list.find((entry) => entry.agentId === job.agentId && entry.kind === "handoff");
+      if (!target) return;
+      // A fast failed review may already have set a retry marker; keep its state.
+      if (liveTitle && target.title !== liveTitle) target.title = liveTitle;
+      await saveJobs();
       await record({
-        at: now.toISOString(),
+        at: reviewSentAt,
         agentId: job.agentId,
         title: target.title,
         provider: job.provider,
@@ -1090,7 +1671,7 @@ export function createEngine(
     for (const id of chain) {
       let refreshed: AgentRefresh | null = null;
       try {
-        refreshed = await api.agents.ref(id).refresh();
+        refreshed = await withTimeout(api.agents.ref(id).refresh(), TITLE_LOOKUP_MS, "refresh");
       } catch (error) {
         console.error(`[quota-relay] could not refresh the replacement ${id}`, codeOf(error));
         return false;
@@ -1153,7 +1734,7 @@ export function createEngine(
       record({
         at: new Date().toISOString(),
         agentId: job.agentId,
-        title: job.title,
+        title: afterArchive.title,
         provider: job.provider,
         outcome: "reclaimed",
         detail: archived > 0 ? `${archived} replacement${archived === 1 ? "" : "s"} archived` : "replacement already archived",
@@ -1168,11 +1749,16 @@ export function createEngine(
    * history, but mark the return retryable so the task is not left permanently marked as
    * reviewing. A manual Return ignores `returnRetryAt` and can retry at once.
    */
-  async function markReturnFailed(job: Job, now: Date, why: "failed" | "canceled" | "stalled" = "failed"): Promise<void> {
+  async function markReturnFailed(
+    job: Job,
+    now: Date,
+    why: "failed" | "canceled" | "stalled" = "failed",
+    notBefore: Date | null = null,
+  ): Promise<void> {
     await serialize(async () => {
       const list = await jobs();
       const target = list.find((entry) => entry.agentId === job.agentId && entry.kind === "handoff");
-      if (!target || target.returnedAt === null) return;
+      if (!target || target.returnedAt === null || target.returnRetryAt || target.reviewedAt) return;
       target.returnAttempts = (target.returnAttempts ?? 0) + 1;
       // A cancelled review is the user's call, and a review that keeps failing will not be fixed by
       // sending the same brief again. Either stops automatic returns; Return still works by hand.
@@ -1185,7 +1771,9 @@ export function createEngine(
         console.error(`[quota-relay] stopped automatic returns for ${job.agentId}: ${reason}`);
         return;
       }
-      target.returnRetryAt = new Date(now.getTime() + FALLBACK_DELAY_MS).toISOString();
+      const fallbackRetry = now.getTime() + FALLBACK_DELAY_MS;
+      const retryAt = notBefore ? Math.max(fallbackRetry, notBefore.getTime()) : fallbackRetry;
+      target.returnRetryAt = new Date(retryAt).toISOString();
       await saveJobs();
     });
   }
@@ -1244,18 +1832,23 @@ export function createEngine(
     hop: number,
     reset: Date | null,
     now: Date,
-    options: { requireConfirm?: boolean } = {},
+    options: {
+      requireConfirm?: boolean;
+      manual?: { targets: FallbackTarget[] | null };
+      onCreated?: (id: string | null, target: string) => void;
+    } = {},
   ): Promise<"handed-off" | "already-moving" | "failed" | "cancelled"> {
     // Turn events may overlap. The first claim creates the only replacement; a parallel event
     // stops here and lets that handoff record its outcome instead of starting a second agent.
     if (moving.has(event.agent.id)) return "already-moving";
     moving.add(event.agent.id);
     try {
+      let replaced: Job[] = [];
       // Record the intent before the replacement exists. A plugin reload or crash after the
       // agent is created must not leave the source free to start a second one.
       const claim = await serialize(async (): Promise<"claimed" | "already-moving" | "cancelled"> => {
         const current = await jobs();
-        if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff")) {
+        if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff" && !entry.reviewedAt)) {
           return "already-moving";
         }
         if (
@@ -1264,6 +1857,7 @@ export function createEngine(
         ) {
           return "cancelled";
         }
+        replaced = current.filter((entry) => entry.agentId === event.agent.id);
         state.jobs = [
           ...current.filter((entry) => entry.agentId !== event.agent.id),
           {
@@ -1272,12 +1866,15 @@ export function createEngine(
             title: event.agent.title,
             kind: "handoff",
             handoffAgentId: null,
+            handoffReason: options.manual ? "manual" : "limit",
             dueAt: now.toISOString(),
             baseline: null,
             attempts: 0,
             status: "pending",
             sentAt: null,
             returnedAt: null,
+            workspaceId: event.agent.workspaceId ?? null,
+            ...(event.agent.model ? { model: event.agent.model } : {}),
           },
         ];
         await saveJobs();
@@ -1285,7 +1882,7 @@ export function createEngine(
       });
       if (claim !== "claimed") return claim;
 
-      const moved = await handoff(api, event, settings, turn, hop);
+      const moved = await handoff(api, event, settings, turn, hop, options.manual);
       if (moved.kind !== "failed") {
         const recorded = await serialize(async () => {
           const current = await jobs();
@@ -1293,14 +1890,21 @@ export function createEngine(
           // The user may have dismissed the in-flight record. Do not resurrect it.
           if (!row) return false;
           row.handoffAgentId = moved.kind === "ok" ? moved.id : null;
+          row.handoffTarget = formatTarget(moved.target);
+          row.handoffReason = options.manual ? "manual" : "limit";
           row.dueAt = now.toISOString();
           row.attempts = 1;
           row.status = "sent";
           row.sentAt = now.toISOString();
           // A stated reset is also tracked in the account cooldown, but keeping it on the row
-          // means a lost accounts file cannot cut the wait short. Without a reset, use the same
-          // fallback delay the resume path uses.
-          row.returnRetryAt = (reset ?? new Date(now.getTime() + FALLBACK_DELAY_MS)).toISOString();
+          // means a lost accounts file cannot cut the wait short. A manual handoff on an account
+          // that is not cooling stays on the replacement until the user clicks Return.
+          if (options.manual && !reset) {
+            row.returnRetryAt = null;
+            row.returnStoppedAt = now.toISOString();
+          } else {
+            row.returnRetryAt = (reset ?? new Date(now.getTime() + FALLBACK_DELAY_MS)).toISOString();
+          }
           state.jobs = current;
           await saveJobs();
           await record({
@@ -1334,10 +1938,12 @@ export function createEngine(
         } else {
           marked.delete(event.agent.id);
         }
+        options.onCreated?.(moved.kind === "ok" ? moved.id : null, formatTarget(moved.target));
         return "handed-off";
       }
 
-      // The replacement was not created. Remove the intent row so the resume fallback can run.
+      // The replacement was not created. Remove the intent row and restore any prior rows so
+      // attempt counts and pending resumes/confirmations are not lost.
       const hadIntent = await serialize(async () => {
         const current = await jobs();
         const next = current.filter(
@@ -1350,6 +1956,9 @@ export function createEngine(
             ),
         );
         const removed = next.length !== current.length;
+        if (removed && replaced.length > 0 && !next.some((entry) => entry.agentId === event.agent.id)) {
+          next.push(...replaced);
+        }
         state.jobs = next;
         if (removed) await saveJobs();
         return removed;
@@ -1369,7 +1978,12 @@ export function createEngine(
     // record, and makes the return retryable: the account may have run out again, or the review
     // may need another attempt, while the replacement is still the only way the task is moving.
     let returning = (await jobs()).find(
-      (entry) => entry.agentId === event.agent.id && entry.kind === "handoff" && entry.returnedAt !== null,
+      (entry) =>
+        entry.agentId === event.agent.id &&
+        entry.kind === "handoff" &&
+        entry.returnedAt !== null &&
+        !entry.returnRetryAt &&
+        !entry.reviewedAt,
     );
     const now = new Date();
     if (event.outcome.kind === "canceled") {
@@ -1422,36 +2036,25 @@ export function createEngine(
     }
 
     if (returning) {
+      const reset = notice && structured ? parseResetAt(notice, now) : null;
       if (notice && structured && coversWholeAccount(event.agent.provider, limitScope(notice))) {
+        const source = await api.agents.ref(event.agent.id).refresh().catch(() => null);
         await serialize(async () => {
           const current = await accounts();
-          const next = recordAccount(current, event.agent.provider, parseResetAt(notice, now), limitScope(notice), now);
+          const next = recordAccount(current, event.agent.provider, reset, limitScope(notice), now, modelOf(source?.agent));
           if (next !== current) {
-            state.accounts = next;
             usageCache = null;
-            await writeAccounts(next, store?.accounts).catch((error) =>
-              console.error("[quota-relay] could not save accounts", codeOf(error)),
-            );
+            await saveAccounts(next);
           }
         });
-      } else if (turnSucceeded && isCooling(await accounts(), event.agent.provider, now)) {
-        await serialize(async () => {
-          const current = await accounts();
-          const next = dropAccount(current, event.agent.provider);
-          if (next !== current) {
-            state.accounts = next;
-            usageCache = null;
-            await writeAccounts(next, store?.accounts).catch((error) =>
-              console.error("[quota-relay] could not save accounts", codeOf(error)),
-            );
-            console.error(`[quota-relay] cleared cooldown for ${event.agent.provider}: turn completed`);
-          }
-        });
+      } else if (turnSucceeded) {
+        await quotaWorks(api, event, turn, now);
       }
-      if (event.outcome.kind === "completed" && !structured) {
+      // A prose-only limit is untrusted elsewhere, so it cannot stand in for a successful review.
+      if (event.outcome.kind === "completed" && notice === null) {
         if (!(await reclaim(api, returning))) await markReviewDone(returning, now);
       } else {
-        await markReturnFailed(returning, now);
+        await markReturnFailed(returning, now, "failed", reset);
       }
       return;
     }
@@ -1459,21 +2062,11 @@ export function createEngine(
     if (notice || disconnected) event = await withSessionName(api, event);
 
     if (!notice) {
-      if (turnSucceeded && isCooling(await accounts(), event.agent.provider, now)) {
-        await serialize(async () => {
-          const current = await accounts();
-          const next = dropAccount(current, event.agent.provider);
-          if (next !== current) {
-            state.accounts = next;
-            usageCache = null;
-            await writeAccounts(next, store?.accounts).catch((error) =>
-              console.error("[quota-relay] could not save accounts", codeOf(error)),
-            );
-            console.error(`[quota-relay] cleared cooldown for ${event.agent.provider}: turn completed`);
-          }
-        });
+      if (turnSucceeded) {
+        await dropRows(event.agent.id, (entry) => entry.kind === "confirm" && entry.status === "pending");
+        await quotaWorks(api, event, turn, now);
       }
-      if (disconnected && !(await handedOff(event.agent))) {
+      if (disconnected && !(await handedOff(api, event.agent))) {
         await scheduleResume(api, event, now, { cause: "connection" });
       }
       return;
@@ -1487,13 +2080,10 @@ export function createEngine(
     if (structured && coversWholeAccount(provider, limitScope(notice))) {
       await serialize(async () => {
         const current = await accounts();
-        const next = recordAccount(current, provider, reset, limitScope(notice), now);
+        const next = recordAccount(current, provider, reset, limitScope(notice), now, event.agent.model);
         if (next !== current) {
-          state.accounts = next;
           usageCache = null;
-          await writeAccounts(next, store?.accounts).catch((error) =>
-            console.error("[quota-relay] could not save accounts", codeOf(error)),
-          );
+          await saveAccounts(next);
         }
       });
     }
@@ -1501,7 +2091,7 @@ export function createEngine(
     // One stop, one replacement. A later turn on the source (an automatic follow-up, a retry, or
     // a message the user sent after the handoff) must never reopen the task: resuming it would
     // run the old agent beside the replacement, and a second limit would create a duplicate.
-    if (await handedOff(event.agent)) {
+    if (await handedOff(api, event.agent)) {
       console.error(`[quota-relay] ${event.agent.id} was already handed off; ignoring this stop`);
       return;
     }
@@ -1551,8 +2141,12 @@ export function createEngine(
     // A bare 429 clears in minutes: moving the task to another vendor would cost far more than
     // waiting. A sub-agent belongs to its parent, so it is resumed in place, never replaced.
     const transient = !isSubscriptionLimit(notice, failed?.code, reset);
+    if (!transient && settings.reclaimAfterReset && !event.agent.parentAgentId) {
+      if (await directReturnOnReplacementLimit(api, event.agent.id, settings, now)) return;
+    }
     const canMove =
       settings.autoSwitch &&
+      parseChain(settings.fallbackChain).length > 0 &&
       !transient &&
       !event.agent.parentAgentId &&
       !resetsSoon(reset ?? coolingUntil(await accounts(), provider, now), now);
@@ -1573,13 +2167,16 @@ export function createEngine(
     stop: { cause: "connection" } | { cause?: undefined; reset: Date | null; transient: boolean },
   ): Promise<void> {
     const provider = event.agent.provider;
+    const baseline =
+      (await withTimeout(api.agents.ref(event.agent.id).refresh(), TITLE_LOOKUP_MS, "refresh").catch(() => null))?.agent
+        ?.lastUserMessageAt ?? now.toISOString();
     await serialize(async () => {
       const current = await jobs();
       // A handoff recorded while this event was reading must not be replaced by a resume row: the
       // source would then become resumable beside the replacement, and its next limit would hand
       // the same task off a second time.
-      if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff")) return;
-      const prior = current.find((job) => job.agentId === event.agent.id);
+      if (current.some((entry) => entry.agentId === event.agent.id && entry.kind === "handoff" && !entry.reviewedAt)) return;
+      const prior = current.find((job) => job.agentId === event.agent.id && job.kind === "resume");
       // A limit already waiting for its reset outranks a dropped connection: replacing it would
       // send into the limit within minutes.
       if (stop.cause === "connection" && prior?.kind === "resume" && prior.status === "pending" && !prior.cause) return;
@@ -1588,9 +2185,11 @@ export function createEngine(
       if (prior && prior.cause === stop.cause) {
         if (prior.status === "sent" && prior.sentAt !== null && now.getTime() - Date.parse(prior.sentAt) < SAME_STOP_MS) {
           attempts = prior.attempts;
-        } else if (stop.cause === "connection" && prior.status === "pending") {
-          // Another turn can fail while a reconnect still waits. With no network a turn can also fail
-          // before its own continue is recorded as sent; count that one, or the tries never run out.
+        } else if (prior.status === "pending") {
+          // A continue still being sent can fail before the sender records its attempt. Count it for
+          // both limit and connection stops, or a fast repeated limit never reaches the cap.
+          // With no network a turn can also fail while a reconnect waits, so connection stops count
+          // that in-flight send too.
           attempts = prior.attempts + (sending.has(event.agent.id) ? 1 : 0);
         }
       }
@@ -1617,8 +2216,6 @@ export function createEngine(
           ? new Date(now.getTime() + reconnectWait(attempts))
           : await dueWhen(provider, stop.reset, stop.transient, now);
       const due = new Date(base.getTime() + jitter());
-      const baseline =
-        (await api.agents.ref(event.agent.id).refresh().catch(() => null))?.agent?.lastUserMessageAt ?? now.toISOString();
 
       state.jobs = [
         ...current.filter((job) => job.agentId !== event.agent.id),
@@ -1634,7 +2231,8 @@ export function createEngine(
           status: "pending",
           sentAt: null,
           returnedAt: null,
-          ...(stop.cause ? { cause: stop.cause } : {}),
+          workspaceId: event.agent.workspaceId ?? null,
+          ...(stop.cause ? { cause: stop.cause } : stop.transient ? {} : limitHit(now, event.agent.model)),
         },
       ];
       await saveJobs();
@@ -1646,14 +2244,17 @@ export function createEngine(
     if (ticking) return;
     ticking = true;
     try {
-      if (dirty) await serialize(saveJobs);
-      // The common case is nothing waiting: answer it from memory, without a settings read.
+      // Load before flushing so expired entries pruned on startup are persisted on the first tick.
       const schedule = await jobs();
+      const currentAccounts = await accounts();
+      if (dirty) await serialize(saveJobs);
+      if (accountsDirty) await serialize(persistAccounts);
+      // The common case is nothing waiting: answer it from memory, without a settings read.
       const hasResume = schedule.some((job) => job.kind === "resume" && job.status === "pending");
       // A handoff row always deserves a pass: it may need its durable marker backfilled, even when
       // automatic returns are off and it has no replacement id.
       const hasHandoff = schedule.some((job) => job.kind === "handoff");
-      const hasCooling = Object.keys(await accounts()).length > 0;
+      const hasCooling = Object.keys(currentAccounts).length > 0;
       if (!hasResume && !hasHandoff && !hasCooling) return;
       if (!hasResume && !hasHandoff && hasCooling) {
         await reconcileCoolingAccounts(api, new Date(), { maxAgeMs: 60_000, timeoutMs: 3_000 });
@@ -1677,6 +2278,20 @@ export function createEngine(
       }
       const now = new Date();
       await reconcileCoolingAccounts(api, now, { maxAgeMs: 60_000, timeoutMs: 3_000 });
+      await checkEarlyResets(api, now);
+
+      // An archived replacement unlocks its source even when automatic returns are off.
+      for (const job of await jobs()) {
+        if (stalePendingClaim(job, now)) {
+          await dropRows(job.agentId, (entry) => entry.kind === "handoff" && entry.status === "pending" && entry.handoffAgentId === null);
+          console.error(`[quota-relay] dropped a stale handoff claim for ${job.agentId}`);
+          continue;
+        }
+        if (job.kind !== "handoff" || job.handoffAgentId === null) continue;
+        const list = await jobs();
+        const live = list.find((entry) => entry.agentId === job.agentId && entry.kind === "handoff");
+        if (live && (await replacementChainDead(api, live, list))) await releaseDeadHandoff(api, live);
+      }
 
       const current = await jobs();
       const perAccount = new Map<string, number>();
@@ -1693,6 +2308,7 @@ export function createEngine(
           await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
           continue;
         }
+        if (underActiveReview(job.agentId, current)) continue;
         if (job.cause === "connection" && !settings.resumeAfterDisconnect) {
           await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "resuming after connection failures was turned off" });
           continue;
@@ -1719,9 +2335,8 @@ export function createEngine(
         // Someone is already working in this agent; do not interrupt or queue behind it.
         if (snapshot.status === "running") continue;
         // A handoff marker outlives the jobs row. A stale resume row must not revive the source
-        // after its record was dismissed or pruned.
-        const marked = snapshot.metadata?.[HANDED_OFF_KEY];
-        if (marked !== undefined && marked !== null) {
+        // after its record was dismissed or pruned unless its replacement has been archived.
+        if (await hasActiveHandoffMarker(api, job.agentId, snapshot.metadata?.[HANDED_OFF_KEY])) {
           await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
           continue;
         }
@@ -1744,13 +2359,14 @@ export function createEngine(
           }
         }
         // Paseo may name a session after the stop that scheduled this row. Keep that name.
-        const liveTitle = sessionDisplayName(refreshed?.project?.workspaceName, snapshot.title);
+        const liveTitle = sessionDisplayName(snapshot.title, refreshed?.project?.workspaceName);
 
         // A cancel, a re-plan, or a handoff may have landed while this loop awaited; never send
         // for a stale row, and never revive a source whose task already moved.
         if (moving.has(job.agentId)) continue;
         const list = await jobs();
         if (list.some((entry) => entry.agentId === job.agentId && entry.kind === "handoff")) continue;
+        if (underActiveReview(job.agentId, list)) continue;
         const live = list.find(
           (entry) =>
             entry.agentId === job.agentId &&
@@ -1759,6 +2375,7 @@ export function createEngine(
             entry.status === "pending",
         );
         if (!live) continue;
+        if (moving.has(job.agentId)) continue;
         if (sending.has(job.agentId)) continue;
         sending.add(job.agentId);
         try {
@@ -1809,7 +2426,7 @@ export function createEngine(
               title: target.title,
               provider: job.provider,
               outcome: "resumed",
-              detail: target.cause === "connection" ? "after a connection failure" : null,
+              detail: target.cause === "connection" ? "after a connection failure" : target.early ? "the limit reset early" : null,
             });
           });
           console.error(`[quota-relay] continued ${job.agentId}`);
@@ -1860,6 +2477,15 @@ export function createEngine(
             const retryPending = entry.returnRetryAt !== undefined && entry.returnRetryAt !== null;
             // A non-null returnedAt without a retry marker is a review in progress.
             if (entry.returnedAt !== null && !retryPending) return false;
+            // An intermediate replacement is archived when the root returns; do not also send it a
+            // review. Once a manual return is already under way, let it finish or retry.
+            if (entry.returnedAt === null && isIntermediateHandoff(entry, current)) return false;
+            const chain = replacementChain(entry, current);
+            const descendantReviewing = chain.some((id) => {
+              const row = current.find((candidate) => candidate.agentId === id && candidate.kind === "handoff");
+              return row !== undefined && row.returnedAt !== null;
+            });
+            if (descendantReviewing) return false;
             if (!retryPending) return true;
             const retryAt = Date.parse(entry.returnRetryAt as string);
             return Number.isFinite(retryAt) && retryAt <= now.getTime();
@@ -1871,8 +2497,13 @@ export function createEngine(
             perAccount.set(job.provider, (perAccount.get(job.provider) ?? 0) + 1);
           } else if (result.error === RETURN_SOURCE_GONE || result.error === RETURN_REPLACEMENT_GONE) {
             // Nothing can ever return to an archived original, or review a chain whose replacements
-            // are all archived; stop polling it. The source's marker still blocks a second handoff.
-            await dropRows(job.agentId, (entry) => entry.kind === "handoff");
+            // are all archived; stop polling it. Clear the marker when every replacement is gone so
+            // the original session can be relayed again if it hits a later limit.
+            if (result.error === RETURN_REPLACEMENT_GONE) {
+              await releaseDeadHandoff(api, job);
+            } else {
+              await dropRows(job.agentId, (entry) => entry.kind === "handoff");
+            }
             const what = result.error === RETURN_SOURCE_GONE ? "the original agent is gone" : "every replacement is gone";
             console.error(`[quota-relay] dropped the handoff record for ${job.agentId}: ${what}`);
           } else if (result.error === RETURN_SOURCE_USED) {
@@ -1901,9 +2532,11 @@ export function createEngine(
         const id = entry?.agent?.id;
         if (typeof id !== "string") continue;
         const projectName = entry?.project?.projectName;
+        const workspaceId = entry?.agent?.workspaceId;
         agents.set(id, {
-          displayName: sessionDisplayName(entry?.project?.workspaceName, entry?.agent?.title),
+          displayName: sessionDisplayName(entry?.agent?.title, entry?.project?.workspaceName),
           projectName: typeof projectName === "string" && projectName.trim() ? projectName : null,
+          workspaceId: typeof workspaceId === "string" && workspaceId.trim() ? workspaceId : null,
         });
       }
     } catch (error) {
@@ -1923,7 +2556,12 @@ export function createEngine(
       jobs: current.map((job) => {
         const agent = live.get(job.agentId);
         // A live session with no name is not a reason to resurrect the old one.
-        return { ...job, title: agent ? agent.displayName : job.title, projectName: agent?.projectName ?? null };
+        return {
+          ...job,
+          title: agent ? agent.displayName : job.title,
+          projectName: agent?.projectName ?? null,
+          workspaceId: agent?.workspaceId ?? job.workspaceId ?? null,
+        };
       }),
       accounts: currentAccounts,
       // History shows the name Paseo uses now, falling back to the name saved with the outcome.
@@ -1941,9 +2579,15 @@ export function createEngine(
   async function cancel(agentId: string, kind?: Job["kind"]): Promise<boolean> {
     return serialize(async () => {
       const current = await jobs();
+      if (kind === "handoff") {
+        const row = current.find((entry) => entry.agentId === agentId && entry.kind === "handoff");
+        // Dismissing an intermediate replacement would break its chain; let the root finish first.
+        if (row && isIntermediateHandoff(row, current)) return false;
+      }
       const next = current.filter((job) => {
         if (job.agentId !== agentId) return true;
         if (kind === "handoff") return false;
+        if (kind) return job.kind !== kind;
         return job.kind === "handoff";
       });
       const changed = next.length !== current.length;
@@ -1969,12 +2613,29 @@ export function createEngine(
     const settings = await readSettings();
     if (!settings?.enabled) return { ok: false, error: "Automatic resumes are off" };
 
-    const current = await jobs();
+    let current = await jobs();
     // The task already moved. Continuing the source here would run it beside the replacement and
     // the next limit would hand the same task off again. Drop any stale resume row, keep the record.
-    if (current.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) {
-      await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
-      return { ok: false, error: "This session was handed off to another agent" };
+    const handoffRow = current.find((entry) => entry.agentId === agentId && entry.kind === "handoff");
+    if (handoffRow) {
+      if (handoffRow.reviewedAt) {
+        await reclaim(api, handoffRow);
+        await api.agents.ref(agentId).setMetadata?.({ [HANDED_OFF_KEY]: null }).catch(() => undefined);
+        marked.delete(agentId);
+        current = await jobs();
+      } else if (stalePendingClaim(handoffRow, new Date())) {
+        await dropRows(agentId, (entry) => entry.kind === "handoff" && entry.status === "pending" && entry.handoffAgentId === null);
+        current = await jobs();
+      } else if (await replacementChainDead(api, handoffRow, current)) {
+        await releaseDeadHandoff(api, handoffRow);
+        current = await jobs();
+      } else {
+        await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
+        return { ok: false, error: "This session was handed off to another agent" };
+      }
+    }
+    if (underActiveReview(agentId, current)) {
+      return { ok: false, error: "The original session is already reviewing" };
     }
 
     const job = current.find((entry) => entry.agentId === agentId && entry.status === "pending");
@@ -1991,8 +2652,7 @@ export function createEngine(
       await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the agent was archived or deleted" });
       return { ok: false, error: "The agent is gone" };
     }
-    const marked = snapshot.metadata?.[HANDED_OFF_KEY];
-    if (marked !== undefined && marked !== null) {
+    if (await hasActiveHandoffMarker(api, agentId, snapshot.metadata?.[HANDED_OFF_KEY])) {
       await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
       return { ok: false, error: "This session was handed off to another agent" };
     }
@@ -2027,18 +2687,15 @@ export function createEngine(
           );
           if (!stillConfirm || list.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) return;
           const currentAccounts = await accounts();
-          const next = recordAccount(currentAccounts, job.provider, reset, scope, now);
+          const next = recordAccount(currentAccounts, job.provider, reset, scope, now, modelOf(snapshot));
           if (next !== currentAccounts) {
-            state.accounts = next;
             usageCache = null;
-            await writeAccounts(next, store?.accounts).catch((error) =>
-              console.error("[quota-relay] could not save accounts", codeOf(error)),
-            );
+            await saveAccounts(next);
           }
         });
       }
       if (canMove) {
-        const liveTitle = sessionDisplayName(refreshed?.project?.workspaceName, snapshot.title) ?? job.title;
+        const liveTitle = sessionDisplayName(snapshot.title, refreshed?.project?.workspaceName) ?? job.title;
         const turn = await readTurn(api, agentId, job.turnId ?? null);
         const syntheticEvent: TurnEvent = {
           agent: {
@@ -2049,6 +2706,7 @@ export function createEngine(
             cwd: snapshot.cwd ?? undefined,
             metadata: snapshot.metadata ?? null,
             parentAgentId: null,
+            model: modelOf(snapshot),
           },
           turnId: job.turnId ?? null,
           outcome: { kind: "completed" },
@@ -2078,6 +2736,8 @@ export function createEngine(
               status: "pending",
               sentAt: null,
               returnedAt: null,
+              workspaceId: workspaceId ?? null,
+              ...(job.transient ? {} : limitHit(now, modelOf(snapshot))),
             },
           ];
           await saveJobs();
@@ -2089,13 +2749,16 @@ export function createEngine(
       }
       const waitUntil = reset ?? coolingUntil(await accounts(), job.provider, now);
       if (waitUntil && waitUntil.getTime() > now.getTime()) {
+        const liveTitle = sessionDisplayName(snapshot.title, refreshed?.project?.workspaceName);
         const scheduled = await serialize(async () => {
           const list = await jobs();
           const target = list.find((entry) => entry.agentId === agentId && entry.kind === "confirm" && entry.status === "pending");
           if (!target || list.some((entry) => entry.agentId === agentId && entry.kind === "handoff")) return false;
+          if (liveTitle && target.title !== liveTitle) target.title = liveTitle;
           target.kind = "resume";
           target.dueAt = new Date(waitUntil.getTime() + jitter()).toISOString();
           target.baseline = snapshot.lastUserMessageAt ?? now.toISOString();
+          if (!target.transient) Object.assign(target, limitHit(now, modelOf(snapshot)));
           await saveJobs();
           return true;
         });
@@ -2112,15 +2775,27 @@ export function createEngine(
       if (reply === "unknown") return { ok: false, error: "Could not verify whether you replied to this agent" };
     }
 
-    const liveTitle = sessionDisplayName(refreshed?.project?.workspaceName, snapshot.title);
+    const liveTitle = sessionDisplayName(snapshot.title, refreshed?.project?.workspaceName);
 
     // A handoff may have been recorded, or still be creating its replacement, while this agent
     // was being refreshed. Never send the continue prompt into that window.
     if (moving.has(agentId)) return { ok: false, error: "This session was handed off to another agent" };
-    if ((await jobs()).some((entry) => entry.agentId === agentId && entry.kind === "handoff")) {
+    const liveList = await jobs();
+    const activeHandoff = liveList.find(
+      (entry) =>
+        entry.agentId === agentId &&
+        entry.kind === "handoff" &&
+        !entry.reviewedAt &&
+        !stalePendingClaim(entry, new Date()),
+    );
+    if (activeHandoff) {
       await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
       return { ok: false, error: "This session was handed off to another agent" };
     }
+    if (underActiveReview(agentId, liveList)) {
+      return { ok: false, error: "The original session is already reviewing" };
+    }
+    if (moving.has(agentId)) return { ok: false, error: "This session was handed off to another agent" };
 
     try {
       await api.agents.ref(agentId).send(promptFor(job));
@@ -2174,8 +2849,101 @@ export function createEngine(
     const job = current.find((entry) => entry.agentId === agentId && entry.kind === "handoff");
     if (!job) return { ok: false, error: "This session has no handoff record" };
     if (job.returnedAt && !job.returnRetryAt) return { ok: false, error: "The original session is already reviewing" };
-    return sendReturn(api, job, settings, new Date(), true);
+    const ancestorReturning = current.some(
+      (entry) =>
+        entry.kind === "handoff" &&
+        entry.agentId !== agentId &&
+        entry.returnedAt !== null &&
+        replacementChain(entry, current).includes(agentId),
+    );
+    if (ancestorReturning) return { ok: false, error: "The handoff record changed" };
+    const result = await sendReturn(api, job, settings, new Date(), true);
+    if (result.error === RETURN_REPLACEMENT_GONE) await releaseDeadHandoff(api, job);
+    else if (result.error === RETURN_SOURCE_GONE) await dropRows(agentId, (entry) => entry.kind === "handoff");
+    return result;
   }
 
-  return { onTurnAfter, tick, list, cancel, resumeNow, returnNow, clearAccount };
+  /** Hands an agent off immediately on user request, even when automatic switching is off. */
+  async function handoffNow(
+    api: EngineApi,
+    agentId: string,
+    targetText?: string,
+  ): Promise<{ ok: boolean; handoffAgentId: string | null; target: string | null; error: string | null }> {
+    const trimmed = targetText?.trim() ?? "";
+    const explicitTargets = trimmed ? parseChain(trimmed) : null;
+    if (trimmed && (!explicitTargets || explicitTargets.length === 0)) {
+      return { ok: false, handoffAgentId: null, target: null, error: "Could not parse the target account" };
+    }
+    const settings = (await readSettings()) ?? relaySettings.schema.parse({});
+    let refreshed: AgentRefresh | null = null;
+    try {
+      refreshed = await api.agents.ref(agentId).refresh();
+    } catch {
+      return { ok: false, handoffAgentId: null, target: null, error: "Could not read the agent" };
+    }
+    const snapshot = refreshed?.agent ?? null;
+    if (!snapshot || snapshot.archivedAt) {
+      return { ok: false, handoffAgentId: null, target: null, error: "The agent is gone" };
+    }
+    if (snapshot.status === "running") {
+      return { ok: false, handoffAgentId: null, target: null, error: "Wait for the current turn to finish before handing off" };
+    }
+    if (snapshot.background) {
+      return { ok: false, handoffAgentId: null, target: null, error: "Background helper agents cannot be handed off" };
+    }
+    if (
+      snapshot.parentAgentId ||
+      (typeof snapshot.labels?.["paseo.parent-agent-id"] === "string" &&
+        snapshot.labels["paseo.parent-agent-id"].trim().length > 0)
+    ) {
+      return { ok: false, handoffAgentId: null, target: null, error: "Sub-agents cannot be handed off" };
+    }
+    const workspaceId = snapshot.workspaceId ?? null;
+    if (!workspaceId) {
+      return { ok: false, handoffAgentId: null, target: null, error: "This agent has no workspace" };
+    }
+    const provider = snapshot.provider ?? null;
+    if (!provider) {
+      return { ok: false, handoffAgentId: null, target: null, error: "Could not determine the agent's provider" };
+    }
+    const liveTitle = sessionDisplayName(snapshot.title, refreshed?.project?.workspaceName);
+    const now = new Date();
+    const syntheticEvent: TurnEvent = {
+      agent: {
+        id: agentId,
+        provider,
+        title: liveTitle,
+        workspaceId,
+        cwd: snapshot.cwd ?? undefined,
+        metadata: snapshot.metadata ?? null,
+        parentAgentId: null,
+        model: modelOf(snapshot),
+      },
+      turnId: `manual-${now.toISOString()}`,
+      outcome: { kind: "completed" },
+    };
+    if (await handedOff(api, syntheticEvent.agent)) {
+      return { ok: false, handoffAgentId: null, target: null, error: "This session was already handed off" };
+    }
+    const hop = Number(snapshot.metadata?.[HOP_KEY] ?? 0);
+    const reset = coolingUntil(await accounts(), provider, now);
+    const emptyTurn: TurnContext = { user: [], assistant: [], errors: [], toolCalls: 0, reasoning: 0, ending: null, startedAt: null };
+    let created: { id: string | null; target: string } | null = null;
+    const result = await attemptHandoff(api, syntheticEvent, settings, emptyTurn, Number.isFinite(hop) ? hop : 0, reset, now, {
+      manual: { targets: explicitTargets },
+      onCreated: (id, target) => {
+        created = { id, target };
+      },
+    });
+    if (result === "handed-off" && created) {
+      const done = created as { id: string | null; target: string };
+      return { ok: true, handoffAgentId: done.id, target: done.target, error: null };
+    }
+    if (result === "already-moving") {
+      return { ok: false, handoffAgentId: null, target: null, error: "A handoff is already in progress" };
+    }
+    return { ok: false, handoffAgentId: null, target: null, error: "No other account with quota left is available" };
+  }
+
+  return { onTurnAfter, tick, list, cancel, resumeNow, returnNow, handoffNow, clearAccount, subscribe };
 }

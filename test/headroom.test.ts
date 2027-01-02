@@ -120,7 +120,7 @@ test("the settings picker shows what is left for each model", () => {
 
 async function stop(name: string, over: Partial<Settings>, options: { from?: string; provider?: string; entries?: unknown[]; title?: string | null; workspaceName?: string } = {}) {
   const path = join(dir, `${name}.json`);
-  const created: Array<{ provider: string; prompt: string; title?: string; thinkingOptionId?: string }> = [];
+  const created: Array<{ provider: string; prompt: string; title?: string; thinkingOptionId?: string; modeId?: string }> = [];
   const values: Settings = { ...relaySettings.schema.parse({}), autoSwitch: true, ...over };
   const engine = createEngine(async () => values, { jobs: path, accounts: `${path}.accounts`, history: `${path}.history` });
   const live = structuredClone(payload);
@@ -296,4 +296,50 @@ test("the picker lists each model's levels and marks its default", () => {
     { id: "high", label: "High", isDefault: true },
   ]);
   assert.deepEqual(antigravity.models[1].thinking, []);
+});
+
+test("the new agent starts at the chosen mode, and an unoffered mode falls back to the provider default", async () => {
+  const claudeEntries = (modes?: Array<{ id: string; label: string }>) => [
+    {
+      provider: "claude",
+      status: "ready",
+      defaultModeId: "default",
+      models: [{ id: "claude-opus-5-5", isDefault: true }],
+      ...(modes ? { modes } : {}),
+    },
+  ];
+  const modes = [
+    { id: "default", label: "Always Ask" },
+    { id: "bypassPermissions", label: "Bypass" },
+    { id: "auto", label: "Auto mode" },
+  ];
+  const chosen = await stop(
+    "mode-chosen",
+    { fallbackChain: "claude [bypassPermissions]" },
+    { provider: "codex", entries: claudeEntries(modes) },
+  );
+  assert.equal(chosen.created[0].provider, "claude/claude-opus-5-5");
+  assert.equal(chosen.created[0].modeId, "bypassPermissions");
+  assert.equal(chosen.history[0].detail, "claude/claude-opus-5-5 [bypassPermissions]");
+
+  const withThinking = await stop(
+    "mode-thinking",
+    { fallbackChain: "claude (high) [auto]" },
+    { provider: "codex", entries: claudeEntries(modes) },
+  );
+  assert.equal(withThinking.created[0].modeId, "auto");
+
+  const unoffered = await stop(
+    "mode-unoffered",
+    { fallbackChain: "claude [full-access]" },
+    { provider: "codex", entries: claudeEntries(modes) },
+  );
+  assert.equal("modeId" in unoffered.created[0], false);
+
+  const unknownHostModes = await stop(
+    "mode-unknown-list",
+    { fallbackChain: "claude [auto]" },
+    { provider: "codex", entries: claudeEntries(undefined) },
+  );
+  assert.equal(unknownHostModes.created[0].modeId, "auto", "a host that does not report modes keeps the chosen id");
 });

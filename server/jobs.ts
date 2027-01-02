@@ -19,6 +19,10 @@ export const JobSchema = z.object({
   kind: z.enum(["resume", "handoff", "confirm"]).default("resume"),
   /** The replacement agent, for a handoff. */
   handoffAgentId: z.string().nullable().default(null),
+  /** The target provider/model (and optional thinking level) a handoff moved to. */
+  handoffTarget: z.string().nullable().optional(),
+  /** Whether a handoff was triggered by a usage limit or manually via `/handoff` / Command Center. */
+  handoffReason: z.enum(["limit", "manual"]).optional(),
   /** When to send the continue, or when the handoff happened. */
   dueAt: z.string(),
   /** The agent's `lastUserMessageAt` when scheduled; a later user message cancels it. */
@@ -48,6 +52,14 @@ export const JobSchema = z.object({
   transient: z.boolean().optional(),
   /** Why a resume waits. Absent means a usage limit. */
   cause: z.enum(["connection"]).optional(),
+  /** When the limit was hit. Present only on a limit whose quota may come back early. */
+  stoppedAt: z.string().optional(),
+  /** The model that ran out, when known. */
+  model: z.string().optional(),
+  /** Set once usage data showed this quota used up, so a later reading with quota is a real change. */
+  seenSpent: z.boolean().optional(),
+  /** Set when quota came back before the stated reset and the continue was moved up. */
+  early: z.boolean().optional(),
   scope: z.enum(["session", "weekly", "daily", "model", "unknown"]).optional(),
 });
 
@@ -144,7 +156,7 @@ function handoffActivity(job: Job): number {
   return times.length > 0 ? Math.max(...times) : Number.NaN;
 }
 
-/** Sent resume rows expire after a day; handoff records after two weeks idle; pending rows never. */
+/** Sent rows and stale confirmations expire after a day; handoff records after two weeks idle; pending resumes never. */
 export function pruneJobs(jobs: Job[], now: Date = new Date()): Job[] {
   const kept = jobs.filter((job) => {
     // A handoff record is active state: it waits for the original's reset, a review turn, or a
@@ -153,6 +165,10 @@ export function pruneJobs(jobs: Job[], now: Date = new Date()): Job[] {
     if (job.kind === "handoff") {
       const at = handoffActivity(job);
       return !Number.isFinite(at) || now.getTime() - at < HANDOFF_RETENTION_MS;
+    }
+    if (job.kind === "confirm" && job.status === "pending") {
+      const at = Date.parse(job.dueAt);
+      return !Number.isFinite(at) || now.getTime() - at < SENT_RETENTION_MS;
     }
     if (job.status !== "sent") return true;
     const at = Date.parse(job.sentAt ?? job.dueAt);

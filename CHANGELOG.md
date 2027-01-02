@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.6.0
+
+### Highlights
+
+- **Catches surprise resets.** When quota comes back before the stated reset — such as a holiday
+  reset or a reset card — waiting agents continue early instead of waiting out the original
+  window. Detected when Paseo's usage data moves from spent to available, or when another agent
+  finishes a new turn on the same account and model. Recent activity notes `"the limit reset
+  early"`; each stop continues early at most once.
+- **Per-account agent mode.** Each account in the fallback list has a **Mode** selector with the
+  provider's permission modes (such as Claude's Bypass, Auto, Accept Edits, Always Ask, and Plan,
+  or Codex's Full Access and Auto-review), or `[mode]` in text form (`claude
+  [bypassPermissions]`), so handoffs can keep working without waiting for approval prompts.
+- **Direct return on replacement limits.** When a replacement hits a subscription limit and the
+  original session already has quota back (with **Return after reset** enabled), Quota Relay
+  returns straight to the original session instead of starting a redundant second hop onto the
+  same provider or making the replacement wait at `maxHops: 1`.
+- **Manual `/handoff` and Command Center actions.** Run `/handoff [provider/model]` in any idle
+  session (or trigger **Hand off this session** in the Command Center) to move a task on demand,
+  even when automatic handoffs are off or no fallback list is configured.
+- **All nine Paseo languages with RTL support.** The screen, settings, sidebar labels, workspace
+  badges, commands, errors, history details, gallery overviews (`OVERVIEW.*.md`), and
+  `assets/media/` previews support English, Simplified Chinese, Japanese, Korean, Spanish, French,
+  Brazilian Portuguese, Russian, and Arabic (with right-to-left layout and localized dates/times).
+- **Live updates, workspace badges, countdowns, and quick-add.** A `relay.updates` push
+  subscription updates waiting counts, sidebar workspace badges, and the Quota Relay screen
+  immediately. Cards show relative countdowns, the target account/model, original session titles
+  in shared workspaces, and **Open** actions across all sections. An **Automatic handoffs**
+  toggle sits directly on the Quota Relay screen with one-tap quick-add buttons when the fallback
+  list is empty.
+- **Smarter handoff briefs.** Briefs preserve the opening task goal alongside the latest
+  substantive instructions (skipping bare replies like `"yes"` or `"proceed"`), scan deeper in
+  long timelines, and omit Paseo `[System Error]` echoes.
+
+### Reliability & fixes
+
+- **Multi-meter & model-scoped accuracy.** Kept Antigravity's Gemini and Claude/GPT quotas apart
+  so one spent meter no longer hides or shifts the other; stored the stopped model on handoff
+  rows for model-aware direct-return checks; matched vendor-prefixed providers such as
+  `deepseek-harness-native` and model families (`Flash`, `Spark`, `Fable`); and prevented old
+  list-level timestamps or stale provider-stamped/elapsed usage reports from causing false early
+  resets or hiding fresh readings.
+- **Reset parsing.** Parsed date- and weekday-qualified resets (`resets Jan 6, 10am`, `resets Mon
+  10am`), bare `UTC`/`GMT` and fixed offsets (`UTC+8`, `GMT-5`), and reset-prefixed relative
+  durations; explicit reset clauses always outrank retry-hint clocks.
+- **Handoff & return safety.** Treated timed-out `agents.create` calls as ambiguous instead of
+  duplicating replacements; reaped stale pending handoff claims after two minutes; fell through to
+  the next eligible account on creation failure; paused replacement resumes while the original is
+  actively reviewing; returned multi-hop chains only to the root original session and archived the
+  whole chain together; unlocked originals when replacements are archived; prevented completed
+  reviews with deferred archival from blocking a new stop; advanced waiting resumes and failed
+  review retries on **Clear** and early resets; persisted load-pruned expired cooldowns and jobs
+  on the first tick; and stopped turns that began before a limit from clearing cooldowns.
+- **Client & settings polish.** Preserved initial values when falling back to manual account
+  entry; coalesced autosave flushes with conflict retry and per-host leftover draft restoration
+  that immediately populates mounted inputs; dropped an old mode when switching an account's
+  provider; avoided double-counting multi-hop chains in workspace badges; and updated copy to
+  `Settings → Plugins → Quota Relay`.
+
 ## 0.5.2
 
 - **Clearer listing.** The description and overview are rewritten, with a demo, a phone screenshot

@@ -2,7 +2,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import { createEngine, type EngineApi, type WaitingJob } from "./server/engine";
 import { buildProviderCatalog } from "./shared/providers";
 import { checkChain, parseChain } from "./shared/handoff";
-import { cancelRpc, checkChainRpc, clearAccountRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc } from "./shared/rpc";
+import { cancelRpc, checkChainRpc, clearAccountRpc, handoffNowRpc, listRpc, providerCatalogRpc, resumeNowRpc, returnNowRpc, updatesSubscription } from "./shared/rpc";
 import { parseUsage, type UsageInfo } from "./shared/usage";
 import { relaySettings, type Settings } from "./shared/settings";
 
@@ -24,6 +24,8 @@ const view = (job: WaitingJob) => ({
   projectName: job.projectName,
   kind: job.kind,
   handoffAgentId: job.handoffAgentId,
+  handoffTarget: job.handoffTarget ?? null,
+  handoffReason: job.handoffReason ?? null,
   dueAt: job.dueAt,
   attempts: job.attempts,
   status: job.status,
@@ -34,6 +36,7 @@ const view = (job: WaitingJob) => ({
   subagent: job.subagent,
   transient: job.transient,
   cause: job.cause,
+  workspaceId: job.workspaceId ?? null,
 });
 
 export default function contribute(server: PluginServerContext) {
@@ -91,6 +94,10 @@ export default function contribute(server: PluginServerContext) {
     const paseo = remember(context.paseo);
     return engine.resumeNow(paseo, agentId);
   });
+  server.handle(handoffNowRpc, async ({ agentId, target }, context) => {
+    const paseo = remember(context.paseo);
+    return engine.handoffNow(paseo, agentId, target);
+  });
   server.handle(returnNowRpc, async ({ agentId }, context) => {
     const paseo = remember(context.paseo);
     return engine.returnNow(paseo, agentId);
@@ -141,6 +148,17 @@ export default function contribute(server: PluginServerContext) {
     // every provider is still loading the client falls back to manual entry.
     const readyEntries = (entries ?? []).filter((entry) => entry.status !== "loading");
     return { providers: buildProviderCatalog(readyEntries, usage, new Date()), checked: true };
+  });
+
+  server.handle(updatesSubscription, (_input, context) => {
+    remember(context.paseo);
+    if (context.signal.aborted) return;
+    let rev = 0;
+    const stop = engine.subscribe(() => {
+      rev += 1;
+      void context.push({ rev }).catch(() => undefined);
+    });
+    context.signal.addEventListener("abort", stop, { once: true });
   });
 
   const timer = setInterval(() => {

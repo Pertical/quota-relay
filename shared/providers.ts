@@ -8,6 +8,13 @@ export interface ThinkingLevel {
   isDefault: boolean;
 }
 
+/** An agent permission mode a provider offers (for example, Bypass or Auto mode). */
+export interface CatalogMode {
+  id: string;
+  label: string;
+  isDefault: boolean;
+}
+
 /** One model Paseo reports for a provider. */
 export interface CatalogModel {
   id: string;
@@ -28,6 +35,8 @@ export interface CatalogProvider {
   /** Known spent: no model has room, and nothing has reset yet. */
   spent: boolean;
   models: CatalogModel[];
+  /** Agent modes this provider offers; empty when it reports none. */
+  modes: CatalogMode[];
 }
 
 /** The parts of Paseo's provider snapshot this plugin reads. */
@@ -46,6 +55,8 @@ export interface SnapshotProvider {
   status?: string | null;
   enabled?: boolean | null;
   models?: readonly SnapshotModel[] | null;
+  modes?: ReadonlyArray<{ id: string; label?: string | null }> | null;
+  defaultModeId?: string | null;
 }
 
 /**
@@ -89,6 +100,11 @@ export function buildProviderCatalog(
       available: entry.status === "ready" && entry.enabled !== false,
       ...overall,
       models,
+      modes: (entry.modes ?? []).map((mode) => ({
+        id: mode.id,
+        label: mode.label?.trim() || mode.id,
+        isDefault: entry.defaultModeId === mode.id,
+      })),
     };
   });
 }
