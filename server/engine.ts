@@ -1199,6 +1199,17 @@ export function createEngine(
     );
   }
 
+  /** True when an ancestor handoff is actively reviewing (or awaiting archive for) this replacement. */
+  function underActiveReview(agentId: string, current: Job[]): boolean {
+    return current.some(
+      (entry) =>
+        entry.kind === "handoff" &&
+        entry.returnedAt !== null &&
+        !entry.returnRetryAt &&
+        replacementChain(entry, current).includes(agentId),
+    );
+  }
+
   /** True when every replacement in a handoff's chain is archived or gone. */
   async function replacementChainDead(api: EngineApi, job: Job, current: Job[]): Promise<boolean> {
     if (!job.handoffAgentId) return false;
@@ -1403,7 +1414,10 @@ export function createEngine(
     }
 
     const returned = await sendReturn(api, liveRoot, settings, now);
-    if (returned.ok) return true;
+    if (returned.ok) {
+      await dropRows(agentId, (entry) => entry.kind !== "handoff");
+      return true;
+    }
     if (returned.error === RETURN_SOURCE_USED) {
       await stopAutomaticReturns(liveRoot.agentId, "the original session was used since the handoff", now);
     } else if (returned.error === RETURN_SOURCE_UNKNOWN) {
@@ -1860,6 +1874,7 @@ export function createEngine(
             sentAt: null,
             returnedAt: null,
             workspaceId: event.agent.workspaceId ?? null,
+            ...(event.agent.model ? { model: event.agent.model } : {}),
           },
         ];
         await saveJobs();
@@ -2293,6 +2308,7 @@ export function createEngine(
           await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
           continue;
         }
+        if (underActiveReview(job.agentId, current)) continue;
         if (job.cause === "connection" && !settings.resumeAfterDisconnect) {
           await dropRows(job.agentId, (entry) => entry.kind !== "handoff", { reason: "resuming after connection failures was turned off" });
           continue;
@@ -2350,6 +2366,7 @@ export function createEngine(
         if (moving.has(job.agentId)) continue;
         const list = await jobs();
         if (list.some((entry) => entry.agentId === job.agentId && entry.kind === "handoff")) continue;
+        if (underActiveReview(job.agentId, list)) continue;
         const live = list.find(
           (entry) =>
             entry.agentId === job.agentId &&
@@ -2617,6 +2634,9 @@ export function createEngine(
         return { ok: false, error: "This session was handed off to another agent" };
       }
     }
+    if (underActiveReview(agentId, current)) {
+      return { ok: false, error: "The original session is already reviewing" };
+    }
 
     const job = current.find((entry) => entry.agentId === agentId && entry.status === "pending");
     if (!job) return { ok: false, error: "Nothing is scheduled for this agent" };
@@ -2686,6 +2706,7 @@ export function createEngine(
             cwd: snapshot.cwd ?? undefined,
             metadata: snapshot.metadata ?? null,
             parentAgentId: null,
+            model: modelOf(snapshot),
           },
           turnId: job.turnId ?? null,
           outcome: { kind: "completed" },
@@ -2759,7 +2780,8 @@ export function createEngine(
     // A handoff may have been recorded, or still be creating its replacement, while this agent
     // was being refreshed. Never send the continue prompt into that window.
     if (moving.has(agentId)) return { ok: false, error: "This session was handed off to another agent" };
-    const activeHandoff = (await jobs()).find(
+    const liveList = await jobs();
+    const activeHandoff = liveList.find(
       (entry) =>
         entry.agentId === agentId &&
         entry.kind === "handoff" &&
@@ -2769,6 +2791,9 @@ export function createEngine(
     if (activeHandoff) {
       await dropRows(agentId, (entry) => entry.kind !== "handoff", { reason: "the task moved to another agent" });
       return { ok: false, error: "This session was handed off to another agent" };
+    }
+    if (underActiveReview(agentId, liveList)) {
+      return { ok: false, error: "The original session is already reviewing" };
     }
     if (moving.has(agentId)) return { ok: false, error: "This session was handed off to another agent" };
 

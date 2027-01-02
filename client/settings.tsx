@@ -136,8 +136,17 @@ export function RelaySettingsScreen({ theme, host }: PluginSurfaceProps) {
   const [confirmReset, setConfirmReset] = useState(false);
 
   // Text fields save once typing pauses, or when the screen closes before that.
-  const unsaved = useRef({ draft, flush, draftPatch });
-  unsaved.current = { draft, flush, draftPatch };
+  const prevHostId = useRef(hostId);
+  const activeHost = useRef({ hostId, settings, draft, flush, draftPatch });
+  useEffect(() => {
+    activeHost.current = { hostId, settings, draft, flush, draftPatch };
+  });
+  useEffect(() => {
+    if (prevHostId.current !== hostId) {
+      prevHostId.current = hostId;
+      setDraft({});
+    }
+  }, [hostId]);
   useEffect(() => {
     if (draft.chain === undefined && draft.note === undefined) return;
     const { patch, chainError, noteError } = draftPatch(draft);
@@ -154,10 +163,11 @@ export function RelaySettingsScreen({ theme, host }: PluginSurfaceProps) {
   }, [draft]);
   useEffect(
     () => () => {
-      const currentDraft = unsaved.current.draft;
-      const { patch } = unsaved.current.draftPatch(currentDraft);
+      const snapshot = activeHost.current;
+      const currentDraft = snapshot.draft;
+      const { patch } = snapshot.draftPatch(currentDraft);
       if (Object.keys(patch).length === 0) return;
-      void unsaved.current.flush(patch).then((ok) => {
+      void snapshot.flush(patch, snapshot.settings).then((ok) => {
         if (ok) return;
         leftoverDrafts.set(hostId, {
           ...(currentDraft.chain !== undefined ? { chain: currentDraft.chain } : {}),
@@ -189,6 +199,12 @@ export function RelaySettingsScreen({ theme, host }: PluginSurfaceProps) {
       restored.note = leftover.note;
     }
     if (Object.keys(restored).length === 0) return;
+    if (restored.chain !== undefined && chain.current && chain.current.getText() !== restored.chain) {
+      chain.current.replaceText(restored.chain);
+    }
+    if (restored.note !== undefined && note.current && note.current.getText() !== restored.note) {
+      note.current.replaceText(restored.note);
+    }
     setDraft((current) => ({
       ...(restored.chain !== undefined && current.chain === undefined ? { chain: restored.chain } : {}),
       ...(restored.note !== undefined && current.note === undefined ? { note: restored.note } : {}),

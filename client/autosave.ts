@@ -30,9 +30,19 @@ export function useAutosave<Values extends object>(
   const latest = useRef({ settings, pending, onResult });
   latest.current = { settings, pending, onResult };
 
-  const flush = (patch: Partial<Values>): Promise<boolean> => {
+  const flush = (patch: Partial<Values>, pinned?: SavableSettings<Values>): Promise<boolean> => {
     const merged = { ...latest.current.pending, ...patch };
     if (Object.keys(merged).length === 0) return Promise.resolve(true);
+    if (pinned && pinned !== latest.current.settings) {
+      const task = inFlightRef.current
+        .catch(() => undefined)
+        .then(async () => {
+          if (pinned.status !== "ready" || !pinned.values || pinned.revision === undefined) return false;
+          return await pinned.save({ ...pinned.values, ...merged }, pinned.revision).catch(() => false);
+        });
+      inFlightRef.current = task;
+      return task;
+    }
     flushQueueRef.current = { ...flushQueueRef.current, ...merged };
     if (flushScheduledRef.current) return flushPromiseRef.current;
     flushScheduledRef.current = true;

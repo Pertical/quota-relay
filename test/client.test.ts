@@ -182,6 +182,16 @@ test("workspaceBadgeInfo prioritizes confirm over resume over handoff", () => {
     ),
     { kind: "reviewing", count: 1, tone: "success" },
   );
+  assert.deepEqual(
+    workspaceBadgeInfo(
+      [
+        base({ agentId: "agent-a", kind: "handoff", status: "sent", handoffAgentId: "agent-b", handoffTarget: "antigravity/gemini-4" }),
+        base({ agentId: "agent-b", kind: "handoff", status: "sent", handoffAgentId: "agent-c", handoffTarget: "deepseek/flash" }),
+      ],
+      "wks-1",
+    ),
+    { kind: "handoff", count: 1, provider: "deepseek", tone: "success" },
+  );
 });
 
 test("all nine Paseo locales validate, resolve plurals, and localize scopes, errors, and history details", () => {

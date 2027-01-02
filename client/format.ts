@@ -89,5 +89,19 @@ export function workspaceBadgeInfo(jobs: readonly JobView[], workspaceId: string
   if (handoffs.length === 0) return null;
   const reviewing = handoffs.filter((job) => Boolean(job.returnedAt && !job.returnRetryAt));
   if (reviewing.length > 0) return { kind: "reviewing", count: reviewing.length, tone: "success" };
-  return { kind: "handoff", count: handoffs.length, provider: targetProviderShort(handoffs[0]), tone: "success" };
+  const replacementIds = new Set(
+    handoffs.map((job) => job.handoffAgentId).filter((id): id is string => Boolean(id)),
+  );
+  const roots = handoffs.filter((job) => !replacementIds.has(job.agentId));
+  const active = roots.length > 0 ? roots : handoffs;
+  const byAgent = new Map(handoffs.map((job) => [job.agentId, job]));
+  let leaf = active[0];
+  const seen = new Set<string>([leaf.agentId]);
+  while (leaf.handoffAgentId) {
+    const next = byAgent.get(leaf.handoffAgentId);
+    if (!next || seen.has(next.agentId)) break;
+    seen.add(next.agentId);
+    leaf = next;
+  }
+  return { kind: "handoff", count: active.length, provider: targetProviderShort(leaf), tone: "success" };
 }

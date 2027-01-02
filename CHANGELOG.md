@@ -6,6 +6,12 @@
   limit and the original session already has quota back (with **Return after reset** enabled),
   Quota Relay returns straight to the original session instead of starting a redundant second hop
   onto the same provider (or making the replacement wait when **Max hops** is 1).
+- **Final review fixes.** Handoff rows now store the stopped model so direct-return usage checks
+  see model-scoped quotas (such as Antigravity Gemini vs. Claude/GPT); pending replacement resumes
+  wait while the original session is actively reviewing and stale replacement rows are cleared on
+  direct return; multi-hop workspace badges count per task using the active hop's provider;
+  restored settings drafts populate already-mounted inputs immediately and host switches flush
+  against the previous host; and the unused `isMultiMeterProvider` helper was removed.
 - **Expired cooldowns and jobs are pruned on disk.** Entries expired on load are now persisted as
   pruned on the first tick even when nothing is waiting.
 

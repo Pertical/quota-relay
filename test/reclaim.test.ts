@@ -1495,3 +1495,151 @@ test("a replacement limit falls through to hop-2 when direct return is ineligibl
     }
   }
 });
+
+test("a replacement's due resume pauses while the original is actively reviewing and resumes after a failed review", async () => {
+  const path = join(dir, "replacement-resume-during-review.json");
+  await writeJobs(
+    [
+      handoffJob({ returnedAt: new Date(Date.now() - 60_000).toISOString() }),
+      resumeJob({ agentId: "agent-b", provider: "copilot/auto", dueAt: new Date(Date.now() - 30_000).toISOString() }),
+    ],
+    path,
+  );
+  const { api, sent } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.tick(api);
+  assert.equal(sent.length, 0, "tick must not wake the replacement mid-review");
+
+  const refused = await engine.resumeNow(api, "agent-b");
+  assert.equal(refused.ok, false);
+  assert.match(refused.error ?? "", /already reviewing/);
+  assert.equal(sent.length, 0);
+
+  // Once the review fails and sets returnRetryAt, the replacement's resume can proceed.
+  await writeJobs(
+    [
+      handoffJob({
+        returnedAt: new Date(Date.now() - 120_000).toISOString(),
+        returnRetryAt: new Date(Date.now() + 3_600_000).toISOString(),
+      }),
+      resumeJob({ agentId: "agent-b", provider: "copilot/auto", dueAt: new Date(Date.now() - 30_000).toISOString() }),
+    ],
+    path,
+  );
+  await engineAt(path).tick(api);
+  assert.deepEqual(sent.map((row) => row.agentId), ["agent-b"]);
+});
+
+test("a successful direct return drops stale confirm or resume rows on the replacement", async () => {
+  const path = join(dir, "direct-return-drops-stale-replacement-row.json");
+  await writeJobs(
+    [
+      handoffJob({ sentAt: new Date(Date.now() - 2 * 3_600_000).toISOString() }),
+      resumeJob({
+        agentId: "agent-b",
+        provider: "antigravity",
+        kind: "confirm",
+        dueAt: new Date(Date.now() - 60_000).toISOString(),
+      }),
+    ],
+    path,
+  );
+  const { api, sent } = directReturnApi({
+    "agent-a": { provider: "claude", title: "Main task", status: "idle" },
+    "agent-b": { provider: "antigravity", title: "Main task → antigravity", status: "idle" },
+  });
+  const engine = engineAt(
+    path,
+    settings({
+      autoSwitch: true,
+      maxHops: 2,
+      fallbackChain: "antigravity, claude, deepseek",
+      reclaimAfterReset: true,
+    }),
+  );
+
+  await engine.onTurnAfter(api, replacementLimitEvent());
+
+  assert.deepEqual(sent.map((row) => row.agentId), ["agent-a"]);
+  const stored = await readJobs(path);
+  assert.equal(stored.some((row) => row.agentId === "agent-b"), false);
+  assert.ok(stored.find((row) => row.agentId === "agent-a")?.returnedAt);
+});
+
+test("attemptHandoff persists the stopped model so direct return detects spent multi-meter usage and falls through", async () => {
+  const path = join(dir, "handoff-persists-model-headroom.json");
+  const base = directReturnApi(
+    {
+      "agent-a": { provider: "antigravity", title: "Gemini task", status: "idle" },
+      "agent-b": { provider: "claude", title: "Gemini task → claude", status: "idle" },
+    },
+    {
+      usage: {
+        fetchedAt: new Date().toISOString(),
+        providers: [
+          {
+            providerId: "antigravity",
+            status: "available",
+            windows: [
+              { id: "gemini-5h", label: "Gemini 5h", remainingPct: 0, resetsAt: new Date(Date.now() + 3_600_000).toISOString() },
+              { id: "3p-5h", label: "Claude and GPT 5h", remainingPct: 100, resetsAt: new Date(Date.now() + 3_600_000).toISOString() },
+            ],
+          },
+        ],
+      },
+    },
+  );
+  const api: EngineApi = {
+    ...base.api,
+    agents: {
+      ref: (agentId) => ({
+        ...base.api.agents.ref(agentId),
+        refresh: async () => ({
+          agent: {
+            provider: agentId === "agent-a" ? "antigravity" : "claude",
+            title: agentId === "agent-a" ? "Gemini task" : "Gemini task → claude",
+            status: "idle",
+            model: agentId === "agent-a" ? "gemini-4-neon" : "claude-opus-5-6",
+          },
+        }),
+      }),
+    },
+  };
+  const engine = engineAt(
+    path,
+    settings({
+      autoSwitch: true,
+      maxHops: 2,
+      fallbackChain: "antigravity, claude, deepseek",
+      reclaimAfterReset: true,
+    }),
+  );
+
+  // First stop hands off agent-a (gemini-4-neon) -> agent-c (claude).
+  await engine.onTurnAfter(api, {
+    agent: {
+      id: "agent-a",
+      provider: "antigravity",
+      title: "Gemini task",
+      workspaceId: "wks",
+      metadata: {},
+    },
+    turnId: "turn-origin",
+    outcome: { kind: "failed", error: { message: "Individual quota reached. Resets in 2 hours." } },
+  });
+  const [afterFirst] = await readJobs(path);
+  assert.equal(afterFirst.kind, "handoff");
+  assert.equal(afterFirst.model, "gemini-4-neon");
+  assert.equal(afterFirst.handoffAgentId, "agent-c");
+
+  // Simulate elapsed/missing local cooldown while Antigravity's gemini-5h usage window is still 0%.
+  await writeAccounts({}, `${path}.accounts`);
+  await engine.onTurnAfter(api, replacementLimitEvent("agent-c", "claude"));
+
+  assert.equal(base.sent.length, 0, "must not bounce back into spent Gemini quota");
+  assert.equal(base.created.length, 2, "falls through to hop-2 on deepseek");
+});
