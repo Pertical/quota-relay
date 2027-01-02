@@ -1000,3 +1000,55 @@ test("return now succeeds when fresh usage shows the original account refilled",
   assert.equal(sent.length, 1);
   assert.equal((await readAccounts(`${path}.accounts`)).claude, undefined);
 });
+
+test("unrelated turns while returnRetryAt or reviewedAt is set do not archive or wedge the record", async () => {
+  const retryPath = join(dir, "return-retry-unrelated.json");
+  const retryAt = new Date(Date.now() + 600_000).toISOString();
+  await writeJobs(
+    [handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString(), returnRetryAt: retryAt })],
+    retryPath,
+  );
+  const { api, archived } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(retryPath);
+  await engine.onTurnAfter(api, reviewEvent({ kind: "completed" }));
+  assert.equal(archived.length, 0);
+  assert.equal((await readJobs(retryPath))[0].returnRetryAt, retryAt);
+
+  const reviewedPath = join(dir, "reviewed-canceled-unrelated.json");
+  const reviewedAt = new Date(Date.now() - 120_000).toISOString();
+  await writeJobs(
+    [handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString(), reviewedAt })],
+    reviewedPath,
+  );
+  const reviewedEngine = engineAt(reviewedPath);
+  await reviewedEngine.onTurnAfter(api, reviewEvent({ kind: "canceled", reason: "user stopped" }));
+  const [kept] = await readJobs(reviewedPath);
+  assert.equal(kept.reviewedAt, reviewedAt);
+  assert.equal(kept.returnStoppedAt, undefined);
+});
+
+test("tick and resumeNow unlock when the replacement behind a leftover marker is archived", async () => {
+  const tickPath = join(dir, "marker-archived-tick.json");
+  await writeJobs([resumeJob()], tickPath);
+  const tickFake = fakeApi({
+    "agent-a": { provider: "claude", status: "idle", metadata: { [HANDED_OFF_KEY]: "agent-b" } },
+    "agent-b": { provider: "codex", archivedAt: new Date().toISOString() },
+  });
+  await engineAt(tickPath, settings({ reclaimAfterReset: false })).tick(tickFake.api);
+  assert.equal(tickFake.sent.length, 1);
+  assert.ok(tickFake.metadata.some((row) => row.agentId === "agent-a" && row.patch[HANDED_OFF_KEY] === null));
+
+  const manualPath = join(dir, "marker-archived-manual.json");
+  await writeJobs([resumeJob({ dueAt: new Date(Date.now() + 3_600_000).toISOString() })], manualPath);
+  const manualFake = fakeApi({
+    "agent-a": { provider: "claude", status: "idle", metadata: { [HANDED_OFF_KEY]: "agent-b" } },
+    "agent-b": { provider: "codex", archivedAt: new Date().toISOString() },
+  });
+  const res = await engineAt(manualPath).resumeNow(manualFake.api, "agent-a");
+  assert.deepEqual(res, { ok: true, error: null });
+  assert.equal(manualFake.sent.length, 1);
+  assert.ok(manualFake.metadata.some((row) => row.agentId === "agent-a" && row.patch[HANDED_OFF_KEY] === null));
+});

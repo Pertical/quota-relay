@@ -51,7 +51,11 @@ const UNITS: Record<string, number> = {
 
 const DURATION_UNIT = "(?:weeks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)";
 const DURATION_TOKEN = `\\d+(?:\\.\\d+)?\\s*${DURATION_UNIT}(?![a-z_])`;
-const RELATIVE_RESET = new RegExp(`\\b(?:within|in|after)\\s+((?:${DURATION_TOKEN}(?:[,\\s]+and\\s+|[,\\s]*))+)`, "i");
+const RELATIVE_RESET = new RegExp(`\\b(?:within|in|after)\\s+((?:${DURATION_TOKEN}(?:[,\\s]+and\\s+|[,\\s]*))+)`, "gi");
+const RESET_RELATIVE_RESET = new RegExp(
+  `(?:resets?|renews?|available again|try again|retry)(?:\\s+(?:at|on|after))?[^.\\n]{0,40}\\b(?:within|in|after)\\s+((?:${DURATION_TOKEN}(?:[,\\s]+and\\s+|[,\\s]*))+)`,
+  "gi",
+);
 const RELATIVE_PART = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(${DURATION_UNIT})(?![a-z_])`, "gi");
 
 const ANTIGRAVITY_PROVIDER = /^antigravity(?:[-_/:]|$)/i;
@@ -91,12 +95,16 @@ export function neverRenews(text: string): boolean {
   return NOT_A_LIMIT.some((pattern) => pattern.test(text));
 }
 
-export function isLimitNotice(text: string): boolean {
+function matchesLimitText(text: string, allowQuoted: boolean): boolean {
   const trimmed = text.trim();
   if (!trimmed || trimmed.length > NOTICE_MAX_CHARS) return false;
-  if (QUOTED.test(trimmed)) return false;
+  if (!allowQuoted && QUOTED.test(text)) return false;
   if (neverRenews(trimmed)) return false;
   return LIMIT_PATTERNS.some((pattern) => pattern.test(trimmed));
+}
+
+export function isLimitNotice(text: string): boolean {
+  return matchesLimitText(text, false);
 }
 
 /** Provider error codes that mean a renewable usage limit, not a billing or context stop. */
@@ -114,7 +122,7 @@ export const LIMIT_CODES = new Set([
  */
 export function isStructuredLimit(message: string, code?: string): boolean {
   if (code && LIMIT_CODES.has(code.toLowerCase())) return !neverRenews(message);
-  return isLimitNotice(message);
+  return matchesLimitText(message, true);
 }
 
 /**
@@ -158,14 +166,24 @@ function positive(date: Date | null, now: Date): Date | null {
 
 /** `2 hours 10 minutes`, `3 days`, `90 minutes`, `45s`, `49h49m16s`. */
 function relative(text: string, now: Date): Date | null {
-  const match = RELATIVE_RESET.exec(text);
-  if (!match) return null;
-  let ms = 0;
-  for (const part of match[1].matchAll(RELATIVE_PART)) {
-    const unit = UNITS[part[2].toLowerCase()];
-    if (unit) ms += Number(part[1]) * unit;
+  const parseMatch = (raw: string): Date | null => {
+    let ms = 0;
+    for (const part of raw.matchAll(RELATIVE_PART)) {
+      const unit = UNITS[part[2].toLowerCase()];
+      if (unit) ms += Number(part[1]) * unit;
+    }
+    if (ms <= 0 || ms > MAX_RESET_HORIZON_MS) return null;
+    return positive(new Date(now.getTime() + ms), now);
+  };
+  for (const match of text.matchAll(RESET_RELATIVE_RESET)) {
+    const parsed = parseMatch(match[1]);
+    if (parsed) return parsed;
   }
-  return ms > 0 ? new Date(now.getTime() + ms) : null;
+  for (const match of text.matchAll(RELATIVE_RESET)) {
+    const parsed = parseMatch(match[1]);
+    if (parsed) return parsed;
+  }
+  return null;
 }
 
 /** `2026-11-25T02:32:00Z`, `1776902400` (seconds or milliseconds). */
@@ -194,7 +212,11 @@ export function statedZone(text: string, after = 0): string | null {
       // Not an IANA zone; a later parenthetical may still name one.
     }
   }
-  return (valid.find((entry) => entry.index >= after) ?? valid[0])?.zone ?? null;
+  const afterParen = valid.find((entry) => entry.index >= after);
+  if (afterParen) return afterParen.zone;
+  const bare = /\b(UTC|GMT)\b/.exec(text.slice(after));
+  if (bare) return bare[1];
+  return valid[0]?.zone ?? null;
 }
 
 function offsetMs(zone: string, instant: Date): number {

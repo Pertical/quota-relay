@@ -212,4 +212,22 @@ test("reconcileAccountsWithUsage clears stale cooldowns only from fresh refilled
     ],
   });
   assert.equal(reconcileAccountsWithUsage(base, shiftedSpent, now).claude.resetAt, "2026-12-23T18:00:00.000Z");
+
+  // Other-product windows (code review, completions, _surface_) never block reconciliation.
+  const otherProduct = parseUsage({
+    fetchedAt: "2026-12-23T13:55:00.000Z",
+    providers: [
+      {
+        providerId: "claude",
+        status: "available",
+        windows: [
+          { id: "five_hour", label: "5-hour", remainingPct: 80 },
+          { id: "code_review", label: "Code review", remainingPct: 0, resetsAt: "2026-12-25T00:00:00.000Z" },
+          { id: "inline_completions", label: "Completions", remainingPct: 0, resetsAt: "2026-12-25T00:00:00.000Z" },
+          { id: "chat_surface_quota", label: "Surface", remainingPct: 0, resetsAt: "2026-12-25T00:00:00.000Z" },
+        ],
+      },
+    ],
+  });
+  assert.deepEqual(reconcileAccountsWithUsage(base, otherProduct, now), {});
 });

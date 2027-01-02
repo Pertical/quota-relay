@@ -1,9 +1,20 @@
 import assert from "node:assert/strict";
+import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
 import { build } from "esbuild";
 import { defineTranslations, useTranslation } from "@getpaseo/plugin/client";
+import { PluginTranslationRuntime } from "../node_modules/@getpaseo/plugin/dist/client/translations.js";
 import { countdownParts, formatCountdown, workspaceBadgeInfo } from "../client/format";
+import {
+  isRtlLocale,
+  localizeError,
+  localizeHistoryDetail,
+  localizeScope,
+  relayMessages,
+  SUPPORTED_LOCALES,
+  type RelayTranslate,
+} from "../client/i18n";
 import { handoffToggleDetail, resumeToggleDetail } from "../client/toggle";
 import type { JobView } from "../shared/rpc";
 
@@ -32,7 +43,7 @@ async function register(bundle: string, os: string): Promise<string[]> {
     "@tanstack/react-query": {},
     zod: await import("zod"),
     "@getpaseo/plugin": await import("@getpaseo/plugin"),
-    "@getpaseo/plugin/client": { defineTranslations, useTranslation },
+    "@getpaseo/plugin/client": { defineTranslations, useTranslation, useSubscription: () => undefined },
     "@getpaseo/plugin/client/ui": {},
   };
   const module = { exports: {} as { default?: (client: unknown) => unknown } };
@@ -171,4 +182,65 @@ test("workspaceBadgeInfo prioritizes confirm over resume over handoff", () => {
     ),
     { kind: "reviewing", count: 1, tone: "success" },
   );
+});
+
+test("all nine Paseo locales validate, resolve plurals, and localize scopes, errors, and history details", () => {
+  assert.equal(SUPPORTED_LOCALES.length, 9);
+  assert.equal(isRtlLocale("ar"), true);
+  assert.equal(isRtlLocale("ar-SA"), true);
+  assert.equal(isRtlLocale("en"), false);
+
+  for (const locale of SUPPORTED_LOCALES) {
+    const runtime = new PluginTranslationRuntime({
+      getLocale: () => locale,
+      subscribe: () => () => {},
+    });
+    const t: RelayTranslate = (key, ...args) => runtime.t(relayMessages, key, ...args);
+    assert.ok(t("sidebar.waiting", { count: 1 }).includes("1"), locale);
+    assert.ok(t("sidebar.waiting", { count: 2 }).includes("2"), locale);
+    assert.ok(t("settings.hopCount", { count: 5 }).includes("5"), locale);
+    assert.ok(localizeScope("session", t), locale);
+    assert.ok(localizeError("Could not send (TIMEOUT)", t)?.includes("TIMEOUT"), locale);
+    assert.equal(localizeError("Sub-agents cannot be handed off", t) !== null, true, locale);
+    assert.ok(localizeHistoryDetail("the limit reset early", t), locale);
+    assert.ok(localizeHistoryDetail("2 replacements archived", t)?.includes("2"), locale);
+    assert.equal(localizeHistoryDetail("codex/gpt-5", t), "codex/gpt-5");
+    runtime.dispose();
+  }
+
+  const zhRuntime = new PluginTranslationRuntime({ getLocale: () => "zh-CN", subscribe: () => () => {} });
+  const tZh: RelayTranslate = (key, ...args) => zhRuntime.t(relayMessages, key, ...args);
+  assert.equal(localizeError("Could not send (TIMEOUT)", tZh), "发送失败（TIMEOUT）");
+  assert.equal(localizeScope("weekly", tZh), "每周");
+  zhRuntime.dispose();
+
+  const arRuntime = new PluginTranslationRuntime({ getLocale: () => "ar", subscribe: () => () => {} });
+  const tAr: RelayTranslate = (key, ...args) => arRuntime.t(relayMessages, key, ...args);
+  assert.match(tAr("badge.handoff", { provider: "codex" }), /←/);
+  arRuntime.dispose();
+});
+
+test("manifest translations and OVERVIEW files cover all nine locales cleanly", () => {
+  const manifestUrl = new URL("../paseo-plugin.json", import.meta.url);
+  const manifest = JSON.parse(readFileSync(manifestUrl, "utf8")) as {
+    media: string[];
+    translations: Record<string, { description: string; media: string[] }>;
+  };
+  for (const rel of manifest.media) {
+    assert.ok(existsSync(new URL(`../${rel}`, import.meta.url)), `missing default media ${rel}`);
+  }
+  for (const locale of SUPPORTED_LOCALES) {
+    if (locale === "en") continue;
+    const entry = manifest.translations[locale];
+    assert.ok(entry?.description, `missing description for ${locale}`);
+    assert.equal(entry.media.length, 3, `expected 3 media items for ${locale}`);
+    for (const rel of entry.media) {
+      assert.ok(existsSync(new URL(`../${rel}`, import.meta.url)), `missing media ${rel}`);
+    }
+    const overviewPath = new URL(`../OVERVIEW.${locale}.md`, import.meta.url);
+    assert.ok(existsSync(overviewPath), `missing OVERVIEW.${locale}.md`);
+    const body = readFileSync(overviewPath, "utf8");
+    assert.doesNotMatch(body, /paseo plugin add|npm install|\bnpm i\b/);
+  }
+  assert.doesNotMatch(readFileSync(new URL("../OVERVIEW.md", import.meta.url), "utf8"), /paseo plugin add|npm install|\bnpm i\b/);
 });

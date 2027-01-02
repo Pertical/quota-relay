@@ -16,6 +16,10 @@ const UNKNOWN: Headroom = { state: "unknown", remainingPct: null };
 
 /** Windows for something other than agent turns: another product, inline completions, code review. */
 const OTHER_PRODUCT = /_surface_|completions|code[-_ ]?review/i;
+/** True for windows that meter another product rather than agent turns. */
+export function isOtherProductWindow(window: UsageWindowInfo): boolean {
+  return OTHER_PRODUCT.test(`${window.id} ${window.label}`);
+}
 /** Names that tie a window to one model line, then to one vendor's models. The narrower name wins. */
 const MODEL_NAMES = /opus|sonnet|haiku|fable|spark|flash/gi;
 const VENDOR_NAMES = /gemini|claude|gpt|deepseek|grok|llama|qwen|kimi|glm|mistral/gi;
@@ -58,7 +62,7 @@ function reportHeadroom(info: UsageInfo, target: FallbackTarget, now: Date, assu
   let tightest: number | null = null;
   let undecided = false;
   for (const window of windows) {
-    if (OTHER_PRODUCT.test(`${window.id} ${window.label}`)) continue;
+    if (isOtherProductWindow(window)) continue;
     const left = leftIn(window, now, assumeResetElapsed);
     if (left === null) continue;
     const names = windowNames(window);

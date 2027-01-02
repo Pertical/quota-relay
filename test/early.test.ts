@@ -372,3 +372,14 @@ test("clearAccount and surprise resets advance waiting resumes and automatic han
   const [unlocked] = await readJobs(resetStore.jobs);
   assert.ok(Date.parse(unlocked.returnRetryAt!) <= Date.now() + 5_000);
 });
+
+test("an Antigravity cooldown with a known model stays when refresh fails to report the model", async () => {
+  const store = stores("antigravity-unknown-model");
+  await writeAccounts(
+    { antigravity: { resetAt: ahead(2 * HOUR), scope: "unknown", updatedAt: ago(2 * HOUR), model: "gemini-4-neon" } },
+    store.accounts,
+  );
+  const [event, entries] = finished("antigravity", ago(HOUR));
+  await createEngine(async () => settings, store).onTurnAfter(apiFor({ models: {}, entries, sent: [] }), event);
+  assert.ok((await readAccounts(store.accounts)).antigravity);
+});

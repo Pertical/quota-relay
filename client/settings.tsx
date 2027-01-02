@@ -99,36 +99,29 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     const models =
       provider.models.length === 0
         ? t("settings.defaultModelOnly")
-        : provider.models.length === 1
-          ? t("settings.modelCountOne")
-          : t("settings.modelCountMany", { count: provider.models.length });
+        : t("settings.modelCount", { count: provider.models.length });
     return `${providerStatus(provider)} · ${models}`;
   };
 
   const hopOptions = Array.from({ length: MAX_HOPS_LIMIT + 1 }, (_, hops) => ({
     value: String(hops),
-    label:
-      hops === 0
-        ? t("settings.hopNone")
-        : hops === 1
-          ? t("settings.hopOne")
-          : t("settings.hopMany", { count: hops }),
+    label: hops === 0 ? t("settings.hopNone") : t("settings.hopCount", { count: hops }),
   }));
 
   const savedChain = settings.status === "ready" ? settings.values.fallbackChain : "";
-  const switching = settings.status === "ready" && settings.values.autoSwitch;
+  const switching = settings.status === "ready" && (pending.autoSwitch ?? settings.values.autoSwitch);
 
   const check = useQuery({
     queryKey: ["quota-relay", "check-chain", savedChain],
     queryFn: () => checkChain({ chain: savedChain }),
     enabled: switching && savedChain.trim().length > 0,
-    staleTime: 5 * 60_000,
+    staleTime: (query) => (query.state.data?.checked ? 5 * 60_000 : 0),
   });
   const catalog = useQuery({
     queryKey: ["quota-relay", "providers"],
     queryFn: () => providerCatalog({}),
     enabled: switching,
-    staleTime: 5 * 60_000,
+    staleTime: (query) => (query.state.data?.checked && query.state.data.providers.length > 0 ? 5 * 60_000 : 0),
   });
 
   // Reset wipes every setting, so it takes a second tap.
@@ -408,7 +401,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                   {rows.map((row, index) => (
                     <View key={`${index}-${row.provider}`} style={{ gap: 8 }}>
                       <SettingsRow label={accountLabel(row)} hint={accountHint(row, index)}>
-                        <View style={{ flexDirection: "row", gap: 8 }}>
+                        <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", gap: 8 }}>
                           <Pressable
                             accessibilityRole="button"
                             accessibilityLabel={t("settings.changeLabel", { account: accountLabel(row) })}
@@ -474,7 +467,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                 hint={t("settings.noteHint")}
                 error={draftErrors.noteError}
                 initialValue={draft.note ?? values.handoffNote ?? ""}
-                placeholder="Keep the existing API shape."
+                placeholder={t("settings.notePlaceholder")}
                 onChangeText={(text) => {
                   setDraft(({ note: _previous, ...rest }) => (text.trim() === (values.handoffNote ?? "") ? rest : { ...rest, note: text }));
                 }}

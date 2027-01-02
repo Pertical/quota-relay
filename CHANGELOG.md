@@ -44,8 +44,27 @@
   directly in the sidebar, and cards display relative countdowns alongside clock times.
 - **Quick-add fallback accounts.** Turning on **Automatic handoffs** with an empty list offers
   one-tap buttons to add ready accounts right from the Quota Relay screen.
-- **Simplified Chinese UI.** The screen, settings, sidebar labels, badges, and commands follow
-  Paseo's language setting in English and Simplified Chinese.
+- **All nine Paseo languages with RTL support.** The screen, settings, sidebar labels, badges,
+  commands, errors, and history details follow Paseo's language setting in English, Simplified
+  Chinese, Japanese, Korean, Spanish, French, Brazilian Portuguese, Russian, and Arabic (with
+  right-to-left layout and localized dates/times). Gallery overviews and `assets/media/` previews
+  are localized for every supported language.
+- **Instant live updates.** A `relay.updates` push subscription updates waiting counts, sidebar
+  badges, and the Quota Relay screen immediately when schedules, cooldowns, or history change.
+- **Manual handoff cards and auto-return.** Manual `/handoff` sessions now show "manual handoff"
+  instead of "ran out" and stay on the replacement until you press **Return** when the original
+  account is not cooling.
+- **Review hardening.** Stopped `autoSwitch` with an empty fallback list from auto-discovering
+  providers on limit hits; preserved prior resume/attempt rows when a handoff creation fails;
+  matched `returning` review turns strictly when no retry/review marker is set; detected sub-agents
+  via `labels["paseo.parent-agent-id"]`; serialized `sending`/`moving` handoff races and moved
+  `refresh()` outside the global mutex in `scheduleResume`; kept Antigravity model cooldowns when
+  model refresh fails and ignored other-product usage windows; skipped `[System Error]` echoes in
+  handoff/return briefs; cleared stale confirmations on clean turns and pruned them after 24 hours;
+  unlocked archived replacements in `tick` and `resumeNow`; accepted bare `UTC`/`GMT` zones,
+  reset-prefixed relative durations, quoted structured errors, and long errors with explicit
+  network codes; coalesced autosave `flush()` writes with conflict retry and avoided caching failed
+  or empty catalog/check results.
 
 ## 0.5.2
 

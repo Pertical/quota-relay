@@ -48,10 +48,10 @@ const NOT_THE_NETWORK = [/certificate|\bCERT_|SELF_SIGNED|UNABLE_TO_/i, /request
 
 export function isConnectionFailure(message: string, code?: string): boolean {
   const trimmed = message.trim();
-  if (trimmed.length > NOTICE_MAX_CHARS) return false;
   if (neverRenews(trimmed) || NOT_THE_NETWORK.some((pattern) => pattern.test(trimmed))) return false;
   // A socket code is the cause even when the wrapper blames something else, as in
   // `Failed to authenticate. API Error: 403 ECONNRESET: The socket connection was closed`.
   if (code && NETWORK_CODES.includes(code.toUpperCase())) return true;
+  if (trimmed.length > NOTICE_MAX_CHARS) return false;
   return NETWORK_CODE.test(trimmed) || CONNECTION_PATTERNS.some((pattern) => pattern.test(trimmed));
 }

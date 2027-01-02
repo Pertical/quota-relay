@@ -1,4 +1,4 @@
-import { defineRpc } from "@getpaseo/plugin";
+import { defineRpc, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const JobViewSchema = z.object({
@@ -11,6 +11,7 @@ export const JobViewSchema = z.object({
   kind: z.enum(["resume", "handoff", "confirm"]),
   handoffAgentId: z.string().nullable(),
   handoffTarget: z.string().nullable().optional(),
+  handoffReason: z.enum(["limit", "manual"]).nullable().optional(),
   dueAt: z.string(),
   attempts: z.number().int().nonnegative(),
   status: z.enum(["pending", "sent"]),
@@ -164,4 +165,11 @@ export const providerCatalogRpc = defineRpc({
     /** False when Paseo's provider list could not be read; the screen falls back to manual entry. */
     checked: z.boolean(),
   }),
+});
+
+/** Pushes a revision bump whenever jobs, accounts, or recent history change on the daemon. */
+export const updatesSubscription = defineSubscription({
+  name: "relay.updates",
+  input: z.object({}),
+  event: z.object({ rev: z.number().int().nonnegative() }),
 });

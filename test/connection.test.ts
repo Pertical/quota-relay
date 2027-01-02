@@ -117,6 +117,10 @@ test("connection failures agents actually report are recognised", () => {
     assert.equal(isConnectionFailure(message), true, message);
   }
   assert.equal(isConnectionFailure("request failed", "ECONNRESET"), true);
+  const longError = `Request failed: ${"x".repeat(450)}`;
+  assert.equal(isConnectionFailure(longError, "ECONNRESET"), true);
+  assert.equal(isConnectionFailure(`${longError} billing payment required`, "ECONNRESET"), false);
+  assert.equal(isConnectionFailure(`${longError} SSL certificate mismatch`, "ECONNRESET"), false);
 });
 
 test("failures that waiting cannot fix are not connection failures", () => {

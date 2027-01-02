@@ -21,6 +21,8 @@ export const JobSchema = z.object({
   handoffAgentId: z.string().nullable().default(null),
   /** The target provider/model (and optional thinking level) a handoff moved to. */
   handoffTarget: z.string().nullable().optional(),
+  /** Whether a handoff was triggered by a usage limit or manually via `/handoff` / Command Center. */
+  handoffReason: z.enum(["limit", "manual"]).optional(),
   /** When to send the continue, or when the handoff happened. */
   dueAt: z.string(),
   /** The agent's `lastUserMessageAt` when scheduled; a later user message cancels it. */
@@ -154,7 +156,7 @@ function handoffActivity(job: Job): number {
   return times.length > 0 ? Math.max(...times) : Number.NaN;
 }
 
-/** Sent resume rows expire after a day; handoff records after two weeks idle; pending rows never. */
+/** Sent rows and stale confirmations expire after a day; handoff records after two weeks idle; pending resumes never. */
 export function pruneJobs(jobs: Job[], now: Date = new Date()): Job[] {
   const kept = jobs.filter((job) => {
     // A handoff record is active state: it waits for the original's reset, a review turn, or a
@@ -163,6 +165,10 @@ export function pruneJobs(jobs: Job[], now: Date = new Date()): Job[] {
     if (job.kind === "handoff") {
       const at = handoffActivity(job);
       return !Number.isFinite(at) || now.getTime() - at < HANDOFF_RETENTION_MS;
+    }
+    if (job.kind === "confirm" && job.status === "pending") {
+      const at = Date.parse(job.dueAt);
+      return !Number.isFinite(at) || now.getTime() - at < SENT_RETENTION_MS;
     }
     if (job.status !== "sent") return true;
     const at = Date.parse(job.sentAt ?? job.dueAt);

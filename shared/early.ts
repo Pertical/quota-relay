@@ -6,6 +6,11 @@
 
 const ANTIGRAVITY_PROVIDER = /^antigravity(?:[-_/:]|$)/i;
 
+/** True for providers that meter separate model families under one account. */
+export function isMultiMeterProvider(provider: string): boolean {
+  return ANTIGRAVITY_PROVIDER.test(provider);
+}
+
 /** Antigravity meters Gemini models apart from the Claude and GPT models it resells. */
 function antigravityMeter(model: string | null | undefined): "gemini" | "third-party" | null {
   if (!model) return null;

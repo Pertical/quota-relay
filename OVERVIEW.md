@@ -12,13 +12,14 @@ waiting. When the first account has quota again, the original agent can review t
   agent is told to continue once it has passed.
 - **See what is waiting.** The Quota Relay screen lists each stopped agent with a countdown and
   when it continues, on desktop and phone, with **Resume now**, **Open** and **Cancel**. Workspaces
-  also show a compact status badge in the sidebar.
+  also show a compact status badge in the sidebar, and updates appear immediately.
 - **Move to another account.** Pick the providers, models and order, or tap a ready account right on
   the Quota Relay screen. You can also run `/handoff` (optionally `/handoff provider/model`) in any
   idle session, or trigger it from the Command Center. A new agent starts in the same workspace
   with a short brief containing the opening task goal and latest substantive instructions.
-- **English and Simplified Chinese UI.** Labels, settings, badges and commands follow Paseo's
-  language setting.
+- **All nine Paseo languages.** Labels, settings, badges, errors, history details and commands
+  follow Paseo's language setting in English, Simplified Chinese, Japanese, Korean, Spanish, French,
+  Brazilian Portuguese, Russian and Arabic (with right-to-left layout).
 - **Bring the work back.** The original agent reviews the changes, then the replacement is archived.
 - **Recover from a dropped connection.** Optionally continue an agent whose turn failed because the
   network went down.

@@ -48,9 +48,11 @@ the Command Center with **Hand off this session**. With no accounts listed yet, 
 **Automatic handoffs** offers one-tap buttons for ready accounts, and `/handoff` picks another
 ready account with quota left automatically.
 
-The plugin UI follows Paseo's language setting in English and Simplified Chinese (`zh-CN`).
+The plugin UI follows Paseo's language setting across all 9 supported languages: English (`en`),
+Simplified Chinese (`zh-CN`), Japanese (`ja`), Korean (`ko`), Spanish (`es`), French (`fr`),
+Brazilian Portuguese (`pt-BR`), Russian (`ru`), and Arabic (`ar`, with right-to-left layout).
 Workspaces with waiting, unconfirmed, or handed-off sessions also show a compact status badge in
-the sidebar.
+the sidebar, updated live over a plugin subscription.
 
 If Paseo's provider list can't be read, the same field accepts the text form: provider ids in
 order, with `/model` to pick a model and a thinking level in parentheses after a space, as in

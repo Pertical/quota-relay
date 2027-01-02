@@ -1,5 +1,5 @@
 import type { AccountState, Accounts } from "./accounts";
-import { reportFor, targetHeadroom, windowApplies } from "./headroom";
+import { isOtherProductWindow, reportFor, targetHeadroom, windowApplies } from "./headroom";
 import { MAX_RESET_HORIZON_MS, type LimitScope } from "./limit";
 
 export interface UsageWindowInfo {
@@ -148,9 +148,9 @@ export function reconcileAccountWithUsage(
     info.windows && info.windows.length > 0
       ? info.windows
       : [{ id: "", label: "", summary: true, remainingPct: info.remainingPct, resetsAt: info.resetsAt }];
-  // A window for other models says nothing about the one that ran out.
+  // A window for other models or other products says nothing about the one that ran out.
   const numeric = rawWindows.filter(
-    (window) => window.remainingPct !== null && windowApplies(window, provider, state.model),
+    (window) => !isOtherProductWindow(window) && window.remainingPct !== null && windowApplies(window, provider, state.model),
   );
   if (numeric.length === 0) return "keep";
 

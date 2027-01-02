@@ -12,8 +12,69 @@
     "paseo": ">=0.17.0"
   },
   "translations": {
+    "ar": {
+      "description": "يُتابع وكلاء Claude وCodex وAntigravity وغيرهم بعد إعادة تعيين حد الاستخدام، أو ينقل المهمة إلى حساب آخر لا تزال لديه حصة.",
+      "media": [
+        "assets/media/demo.ar.gif",
+        "assets/media/screen.ar.png",
+        "assets/media/phone.ar.png"
+      ]
+    },
+    "es": {
+      "description": "Continúa los agentes de Claude, Codex, Antigravity y otros cuando se reinicia su límite de uso, o mueve la tarea a otra cuenta con cuota disponible.",
+      "media": [
+        "assets/media/demo.es.gif",
+        "assets/media/screen.es.png",
+        "assets/media/phone.es.png"
+      ]
+    },
+    "fr": {
+      "description": "Relance Claude, Codex, Antigravity et les autres agents après la réinitialisation d'une limite d'utilisation, ou transfère la tâche vers un autre compte ayant du quota.",
+      "media": [
+        "assets/media/demo.fr.gif",
+        "assets/media/screen.fr.png",
+        "assets/media/phone.fr.png"
+      ]
+    },
+    "ja": {
+      "description": "使用上限のリセット後に Claude、Codex、Antigravity などのエージェントを自動で再開し、枠の残っている別アカウントへタスクを引き継ぎます。",
+      "media": [
+        "assets/media/demo.ja.gif",
+        "assets/media/screen.ja.png",
+        "assets/media/phone.ja.png"
+      ]
+    },
+    "ko": {
+      "description": "사용량 한도가 초기화되면 Claude, Codex, Antigravity 등 에이전트를 자동으로 이어서 실행하거나 할당량이 남은 다른 계정으로 작업을 넘깁니다.",
+      "media": [
+        "assets/media/demo.ko.gif",
+        "assets/media/screen.ko.png",
+        "assets/media/phone.ko.png"
+      ]
+    },
+    "pt-BR": {
+      "description": "Continua agentes Claude, Codex, Antigravity e outros após a renovação do limite de uso, ou move a tarefa para outra conta com cota disponível.",
+      "media": [
+        "assets/media/demo.pt-BR.gif",
+        "assets/media/screen.pt-BR.png",
+        "assets/media/phone.pt-BR.png"
+      ]
+    },
+    "ru": {
+      "description": "Продолжает работу Claude, Codex, Antigravity и других агентов после сброса лимита или переносит задачу на другой аккаунт с доступной квотой.",
+      "media": [
+        "assets/media/demo.ru.gif",
+        "assets/media/screen.ru.png",
+        "assets/media/phone.ru.png"
+      ]
+    },
     "zh-CN": {
-      "description": "在用量上限重置后让 Claude、Codex、Antigravity 等智能体继续工作，或把任务转到仍有额度的其他账号。"
+      "description": "在用量上限重置后让 Claude、Codex、Antigravity 等智能体继续工作，或把任务转到仍有额度的其他账号。",
+      "media": [
+        "assets/media/demo.zh-CN.gif",
+        "assets/media/screen.zh-CN.png",
+        "assets/media/phone.zh-CN.png"
+      ]
     }
   }
 }

@@ -1,14 +1,14 @@
 import type { PluginClientContext, PluginSidebarItemProps, PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
-import { useRpc } from "@getpaseo/plugin/client";
+import { useRpc, useSubscription } from "@getpaseo/plugin/client";
 import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Platform } from "react-native";
 import { formatCountdown, workspaceBadgeInfo } from "./client/format";
-import { relayMessages, useRelayI18n } from "./client/i18n";
+import { localizeError, relayMessages, useRelayI18n, type RelayTranslate } from "./client/i18n";
 import { RELAY_ICON } from "./client/icon";
 import { RelayScreen, RELAY_LIST_KEY } from "./client/screen";
 import { RelaySettingsScreen } from "./client/settings";
-import { handoffNowRpc, listRpc, waitingJobs } from "./shared/rpc";
+import { handoffNowRpc, listRpc, updatesSubscription, waitingJobs } from "./shared/rpc";
 
 const SCREEN_ID = "quota-relay";
 const SETTINGS_ID = `${SCREEN_ID}-settings`;
@@ -20,9 +20,21 @@ const SETTINGS_ID = `${SCREEN_ID}-settings`;
 const BUSY_POLL_MS = 15_000;
 const IDLE_POLL_MS = 60_000;
 
+function formatHandoffError(client: PluginClientContext, error: string | null): string {
+  const fallback = error ?? "Could not hand off this session";
+  if (typeof client.i18n?.t !== "function") return fallback;
+  const t = ((key: string, options?: Record<string, unknown>) =>
+    client.i18n.t(relayMessages, key as never, options as never)) as unknown as RelayTranslate;
+  return localizeError(fallback, t) ?? fallback;
+}
+
 function RelayItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   const { t } = useRelayI18n();
   const list = useRpc(listRpc);
+  const queryClient = useQueryClient();
+  useSubscription(updatesSubscription, {}, () => {
+    void queryClient.invalidateQueries({ queryKey: RELAY_LIST_KEY });
+  });
   const data = useQuery({
     queryKey: RELAY_LIST_KEY,
     queryFn: () => list({}),
@@ -111,7 +123,7 @@ export default function contribute(client: PluginClientContext) {
           agentId: context.agent.id,
           target: context.args.trim() || undefined,
         });
-        if (!res.ok) throw new Error(res.error ?? "Could not hand off this session");
+        if (!res.ok) throw new Error(formatHandoffError(client, res.error));
       },
     }),
   );
@@ -148,7 +160,7 @@ export default function contribute(client: PluginClientContext) {
       keywords: ["quota", "relay", "handoff", "switch", "account"],
       async onSelect(context) {
         const res = await context.rpc(handoffNowRpc, { agentId: context.agent.id });
-        if (!res.ok) throw new Error(res.error ?? "Could not hand off this session");
+        if (!res.ok) throw new Error(formatHandoffError(client, res.error));
       },
     }),
   );

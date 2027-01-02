@@ -18,7 +18,7 @@ import {
 import { relaySettings, type Settings } from "../shared/settings";
 import { useAutosave } from "./autosave";
 import { formatCountdown } from "./format";
-import { useRelayI18n } from "./i18n";
+import { isCjkLocale, isRtlLocale, localizeError, localizeHistoryDetail, localizeScope, useRelayI18n } from "./i18n";
 import { handoffToggleDetail, resumeToggleDetail } from "./toggle";
 
 /** Shared with the sidebar row and workspace badges, so all read one query instead of polling twice. */
@@ -30,17 +30,19 @@ function sessionName(job: JobView): string {
   return [job.projectName, job.title ?? job.agentId.slice(0, 8)].filter(Boolean).join(" · ");
 }
 
-function when(iso: string, unknownLabel: string): string {
+function when(iso: string, locale: string, unknownLabel: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return unknownLabel;
   const sameDay = date.toDateString() === new Date().toDateString();
   return sameDay
-    ? date.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })
-    : date.toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    ? date.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" })
+    : date.toLocaleString(locale, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
 export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
-  const { t } = useRelayI18n();
+  const { t, locale } = useRelayI18n();
+  const rtl = isRtlLocale(locale);
+  const cjk = isCjkLocale(locale);
   const list = useRpc(listRpc);
   const cancel = useRpc(cancelRpc);
   const clearAccount = useRpc(clearAccountRpc);
@@ -49,31 +51,57 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   const providerCatalog = useRpc(providerCatalogRpc);
   const settings = useSettings(relaySettings);
   const queryClient = useQueryClient();
-  const [saveError, setSaveError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   const data = useQuery({ queryKey: QUERY_KEY, queryFn: () => list({}), refetchInterval: 15_000 });
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: QUERY_KEY });
   const cancelJob = useMutation({
     mutationFn: (job: Pick<JobView, "agentId" | "kind">) =>
       cancel({ agentId: job.agentId, kind: job.kind }),
-    onSuccess: invalidate,
+    onMutate: () => setActionError(null),
+    onSuccess: (res) => {
+      if (!res.ok) setActionError(t("screen.cancelStale"));
+      invalidate();
+    },
+    onError: () => setActionError(t("screen.daemonError")),
   });
-  const sendNow = useMutation({ mutationFn: (agentId: string) => resumeNow({ agentId }), onSuccess: invalidate });
-  const sendReturn = useMutation({ mutationFn: (agentId: string) => returnNow({ agentId }), onSuccess: invalidate });
+  const sendNow = useMutation({
+    mutationFn: (agentId: string) => resumeNow({ agentId }),
+    onMutate: () => setActionError(null),
+    onSuccess: (res) => {
+      if (res.error) setActionError(localizeError(res.error, t));
+      invalidate();
+    },
+    onError: () => setActionError(t("screen.daemonError")),
+  });
+  const sendReturn = useMutation({
+    mutationFn: (agentId: string) => returnNow({ agentId }),
+    onMutate: () => setActionError(null),
+    onSuccess: (res) => {
+      if (res.error) setActionError(localizeError(res.error, t));
+      invalidate();
+    },
+    onError: () => setActionError(t("screen.daemonError")),
+  });
   const clearCooldown = useMutation({
     mutationFn: (provider: string) => clearAccount({ provider }),
-    onSuccess: invalidate,
+    onMutate: () => setActionError(null),
+    onSuccess: (res) => {
+      if (!res.ok) setActionError(t("screen.clearStale"));
+      invalidate();
+    },
+    onError: () => setActionError(t("screen.daemonError")),
   });
 
   const { pending: pendingSettings, change } = useAutosave<Settings>(settings, (ok, changed) => {
     if (ok) {
-      setSaveError(null);
+      setActionError(null);
       return;
     }
     const keys = Object.keys(changed);
-    if (keys.length === 1 && keys[0] === "autoSwitch") setSaveError(t("screen.saveHandoffError"));
-    else if (keys.length === 1 && keys[0] === "enabled") setSaveError(t("screen.saveResumeError"));
-    else setSaveError(t("screen.saveError"));
+    if (keys.length === 1 && keys[0] === "autoSwitch") setActionError(t("screen.saveHandoffError"));
+    else if (keys.length === 1 && keys[0] === "enabled") setActionError(t("screen.saveResumeError"));
+    else setActionError(t("screen.saveError"));
   });
 
   const settingsReady = settings.status === "ready";
@@ -89,7 +117,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
     queryKey: ["quota-relay", "providers"],
     queryFn: () => providerCatalog({}),
     enabled: needsAccounts,
-    staleTime: 5 * 60_000,
+    staleTime: (query) => (query.state.data?.checked && query.state.data.providers.length > 0 ? 5 * 60_000 : 0),
   });
 
   const toggleLabels = {
@@ -123,36 +151,43 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
     cancelled: t("outcome.cancelled"),
   } as const;
 
-  const formatTime = (iso: string) => when(iso, t("screen.unknownTime"));
+  const formatTime = (iso: string) => when(iso, locale, t("screen.unknownTime"));
   const countdown = (iso: string) => formatCountdown(iso, countdownLabels);
 
   const toggleResumes = () => {
     if (!values) return;
-    setSaveError(null);
+    setActionError(null);
     change({ enabled: !values.enabled });
   };
   const toggleHandoffs = () => {
     if (!values || !values.enabled) return;
-    setSaveError(null);
+    setActionError(null);
     change({ autoSwitch: !values.autoSwitch });
   };
   const quickAddAccount = (provider: string) => {
     if (!values) return;
-    setSaveError(null);
+    setActionError(null);
     change({ fallbackChain: formatChain([...configuredChain, { provider, model: null }]) });
   };
 
-  const styles = useMemo(
-    () => ({
-      screen: { flex: 1, backgroundColor: theme.colors.surface0 },
-      body: { padding: layout.compact ? 16 : 24, gap: layout.compact ? 12 : 16 },
+  const styles = useMemo(() => {
+    const writingDirection = rtl ? ("rtl" as const) : ("ltr" as const);
+    return {
+      screen: { flex: 1, backgroundColor: theme.colors.surface0, direction: writingDirection },
+      body: { padding: layout.compact ? 16 : 24, gap: layout.compact ? 12 : 16, direction: writingDirection },
       title: {
         color: theme.colors.foreground,
         fontSize: layout.compact ? 18 : 20,
         fontWeight: "600" as const,
+        writingDirection,
       },
-      section: { color: theme.colors.foregroundMuted, fontSize: 12, letterSpacing: 0.6 },
-      hint: { color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 19 },
+      section: {
+        color: theme.colors.foregroundMuted,
+        fontSize: 12,
+        letterSpacing: cjk || rtl ? 0 : 0.6,
+        writingDirection,
+      },
+      hint: { color: theme.colors.foregroundMuted, fontSize: 13, lineHeight: 19, writingDirection },
       row: {
         flexDirection: "row" as const,
         alignItems: "center" as const,
@@ -162,38 +197,34 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
         borderRadius: 10,
         backgroundColor: theme.colors.surface1,
       },
+      rowText: { gap: 2, flex: 1, flexShrink: 1, minWidth: 0 },
+      rowMeta: { color: theme.colors.foregroundMuted, fontSize: 13, flexShrink: 0, writingDirection },
       card: { gap: 6, padding: 12, borderRadius: 10, backgroundColor: theme.colors.surface1 },
-      name: { color: theme.colors.foreground, fontWeight: "600" as const },
-      project: { color: theme.colors.foregroundMuted, fontSize: 13, fontWeight: "600" as const },
-      detail: { color: theme.colors.foregroundMuted, fontSize: 13 },
+      name: { color: theme.colors.foreground, fontWeight: "600" as const, writingDirection },
+      project: { color: theme.colors.foregroundMuted, fontSize: 13, fontWeight: "600" as const, writingDirection },
+      detail: { color: theme.colors.foregroundMuted, fontSize: 13, writingDirection },
       actions: { flexDirection: "row" as const, flexWrap: "wrap" as const, gap: 8, marginTop: 4 },
-      button: { paddingVertical: 8, paddingHorizontal: 12, borderRadius: 8, backgroundColor: theme.colors.surface2 },
+      button: {
+        minHeight: 34,
+        justifyContent: "center" as const,
+        paddingVertical: 8,
+        paddingHorizontal: 12,
+        borderRadius: 8,
+        backgroundColor: theme.colors.surface2,
+        flexShrink: 0,
+      },
+      switchButton: { minWidth: 52, alignItems: "center" as const, flexShrink: 0 },
       primary: { backgroundColor: theme.colors.accent },
       buttonText: { color: theme.colors.foreground, fontSize: 13 },
       primaryText: { color: theme.colors.accentForeground, fontSize: 13 },
-      danger: { color: theme.colors.statusDanger, fontSize: 13 },
-    }),
-    [theme, layout.compact],
-  );
+      danger: { color: theme.colors.statusDanger, fontSize: 13, writingDirection },
+    };
+  }, [theme, layout.compact, rtl, cjk]);
 
   const jobs = data.data?.jobs ?? [];
   const accounts = (data.data?.accounts ?? []).filter((account) => account.cooling);
   const coolingByProvider = new Map(accounts.map((account) => [account.provider, account]));
   const history = data.data?.history ?? [];
-  // A refused resume returns its reason; a transport failure throws.
-  const sendError = sendNow.data?.error ?? (sendNow.error ? t("screen.daemonError") : null);
-  const returnError = sendReturn.data?.error ?? (sendReturn.error ? t("screen.daemonError") : null);
-  const cancelError = cancelJob.error
-    ? t("screen.daemonError")
-    : cancelJob.data && !cancelJob.data.ok
-      ? t("screen.cancelStale")
-      : null;
-  const clearError = clearCooldown.error
-    ? t("screen.daemonError")
-    : clearCooldown.data && !clearCooldown.data.ok
-      ? t("screen.clearStale")
-      : null;
-  const actionError = sendError ?? returnError ?? cancelError ?? clearError ?? saveError;
   const pending = waitingJobs(jobs);
   // Same-project sessions share one heading, so two "continue" sessions are distinguishable.
   const pendingGroups = groupByProject(pending);
@@ -207,7 +238,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
       <Text style={styles.hint}>{t("screen.intro")}</Text>
 
       <View style={styles.row}>
-        <View style={{ gap: 2, flexShrink: 1 }}>
+        <View style={styles.rowText}>
           <Text style={styles.name}>{t("screen.automaticResumes")}</Text>
           <Text style={styles.detail}>{resumeToggleDetail(settings.status, values, toggleLabels)}</Text>
         </View>
@@ -217,14 +248,14 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
           accessibilityLabel={t("screen.automaticResumes")}
           disabled={!settingsReady}
           onPress={toggleResumes}
-          style={[styles.button, enabled ? styles.primary : null, !settingsReady ? { opacity: 0.5 } : null]}
+          style={[styles.button, styles.switchButton, enabled ? styles.primary : null, !settingsReady ? { opacity: 0.5 } : null]}
         >
           <Text style={enabled ? styles.primaryText : styles.buttonText}>{enabled ? t("screen.on") : t("screen.off")}</Text>
         </Pressable>
       </View>
 
       <View style={styles.row}>
-        <View style={{ gap: 2, flexShrink: 1 }}>
+        <View style={styles.rowText}>
           <Text style={styles.name}>{t("screen.automaticHandoffs")}</Text>
           <Text style={styles.detail}>
             {handoffToggleDetail(settings.status, values, configuredProviders, toggleLabels)}
@@ -236,7 +267,12 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
           accessibilityLabel={t("screen.automaticHandoffs")}
           disabled={!settingsReady || !enabled}
           onPress={toggleHandoffs}
-          style={[styles.button, autoSwitch ? styles.primary : null, !settingsReady || !enabled ? { opacity: 0.5 } : null]}
+          style={[
+            styles.button,
+            styles.switchButton,
+            autoSwitch ? styles.primary : null,
+            !settingsReady || !enabled ? { opacity: 0.5 } : null,
+          ]}
         >
           <Text style={autoSwitch ? styles.primaryText : styles.buttonText}>
             {autoSwitch ? t("screen.on") : t("screen.off")}
@@ -284,15 +320,14 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
             const resetText = left
               ? t("screen.freeAgainCountdown", { countdown: left, time: formatTime(account.resetAt) })
               : t("screen.freeAgain", { time: formatTime(account.resetAt) });
+            const scope = localizeScope(account.scope, t);
             return (
               <View key={account.provider} style={styles.row}>
-                <View style={{ gap: 2, flexShrink: 1 }}>
+                <View style={styles.rowText}>
                   <Text style={styles.name}>{account.provider}</Text>
                   <Text style={styles.detail}>
                     {resetText}
-                    {account.scope && account.scope !== "unknown"
-                      ? ` · ${t("screen.limitScope", { scope: account.scope })}`
-                      : ""}
+                    {scope ? ` · ${t("screen.limitScope", { scope })}` : ""}
                   </Text>
                 </View>
                 <Pressable
@@ -412,12 +447,17 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
                     : t("screen.reviewInProgress")
                 : job.status === "pending"
                   ? job.handoffAgentId || Date.parse(job.dueAt) > Date.now() - 120_000
-                    ? t("screen.startingReplacement", { provider: job.provider })
+                    ? job.handoffReason === "manual"
+                      ? t("screen.manualHandoffStarting")
+                      : t("screen.startingReplacement", { provider: job.provider })
                     : t("screen.handoffInterrupted", { provider: job.provider })
                   : (() => {
                       const target = job.handoffTarget
                         ? t("screen.continuedOn", { target: job.handoffTarget })
                         : t("screen.continuedDefault");
+                      if (job.handoffReason === "manual") {
+                        return t("screen.manualHandoffActive", { target });
+                      }
                       if (job.returnStoppedAt) {
                         return t("screen.ranOutReturnStopped", { provider: job.provider, target });
                       }
@@ -484,16 +524,17 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
         <>
           <Text style={styles.section}>{t("screen.historySection")}</Text>
           {history.slice(0, 8).map((entry) => {
+            const detail = localizeHistoryDetail(entry.detail, t);
             const content = (
               <>
-                <View style={{ gap: 2, flexShrink: 1 }}>
+                <View style={styles.rowText}>
                   <Text style={styles.name}>{entry.title ?? entry.agentId.slice(0, 8)}</Text>
                   <Text style={styles.detail}>
                     {outcomeLabels[entry.outcome]}
-                    {entry.detail ? ` · ${entry.detail}` : ""}
+                    {detail ? ` · ${detail}` : ""}
                   </Text>
                 </View>
-                <Text style={styles.detail}>{formatTime(entry.at)}</Text>
+                <Text style={styles.rowMeta}>{formatTime(entry.at)}</Text>
               </>
             );
             return navigation?.openAgent ? (
