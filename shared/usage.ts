@@ -1,6 +1,6 @@
 import type { AccountState, Accounts } from "./accounts";
 import { isOtherProductWindow, reportFor, targetHeadroom, windowApplies } from "./headroom";
-import { MAX_RESET_HORIZON_MS, type LimitScope } from "./limit";
+import { isModelWindowName, MAX_RESET_HORIZON_MS, type LimitScope } from "./limit";
 
 export interface UsageWindowInfo {
   id: string;
@@ -18,6 +18,8 @@ export interface UsageInfo {
   resetsAt: string | null;
   status?: string | null;
   fetchedAt?: string | null;
+  /** The provider's own report timestamp, when it supplied one (not the list-level oldest time). */
+  ownFetchedAt?: string | null;
   windows?: UsageWindowInfo[];
   /** What is left in each reported balance. */
   balances?: number[];
@@ -53,7 +55,8 @@ export function parseUsage(payload: unknown): Map<string, UsageInfo> {
     if (!id) continue;
 
     const status = typeof provider?.status === "string" ? provider.status : null;
-    const fetchedAt = typeof provider?.fetchedAt === "string" ? provider.fetchedAt : payloadFetchedAt;
+    const ownFetchedAt = typeof provider?.fetchedAt === "string" ? provider.fetchedAt : null;
+    const fetchedAt = ownFetchedAt ?? payloadFetchedAt;
     const rawWindows = Array.isArray(provider?.windows) ? provider.windows.map(record).filter((w): w is Json => w !== null) : [];
     const parsedWindows: UsageWindowInfo[] = rawWindows.map((window) => {
       const value = remainingOf(window);
@@ -86,6 +89,7 @@ export function parseUsage(payload: unknown): Map<string, UsageInfo> {
       resetsAt,
       status,
       fetchedAt,
+      ownFetchedAt,
       windows: parsedWindows,
       balances,
       ...(usage.has(id) ? { others: [...others, prior as UsageInfo] } : {}),
@@ -102,7 +106,7 @@ function remainingOf(window: Json): number {
 }
 
 const isModelWindow = (window: UsageWindowInfo): boolean =>
-  /opus|sonnet|haiku|model/i.test(`${window.id} ${window.label}`);
+  isModelWindowName(`${window.id} ${window.label}`);
 
 function windowMatchesScope(window: UsageWindowInfo, scope: LimitScope): boolean {
   const name = `${window.id} ${window.label}`;
@@ -214,15 +218,23 @@ export function reconcileAccountsWithUsage(
       { provider, model: state.model ?? null },
       { hostProviders, now, assumeResetElapsed: false },
     );
+    const info = reportFor(usage, provider, hostProviders);
     if (quota === "room" && state.seenSpent) {
-      changed = true;
-      continue;
+      const ownMs = info?.ownFetchedAt ? Date.parse(info.ownFetchedAt) : Number.NaN;
+      const updatedMs = Date.parse(state.updatedAt);
+      // A provider-stamped report older than this cooldown cannot prove quota came back. A list
+      // timestamp can be old just because another account was rarely refreshed, so only trust an
+      // explicitly stamped provider report for this check.
+      if (!(Number.isFinite(ownMs) && Number.isFinite(updatedMs) && ownMs <= updatedMs)) {
+        changed = true;
+        continue;
+      }
     }
     if (quota === "spent" && !state.seenSpent) {
       changed = true;
       state = { ...state, seenSpent: true };
     }
-    const decision = reconcileAccountWithUsage(state, reportFor(usage, provider, hostProviders), now, provider);
+    const decision = reconcileAccountWithUsage(state, info, now, provider);
     if (decision === "clear") {
       changed = true;
       continue;

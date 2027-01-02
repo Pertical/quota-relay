@@ -154,6 +154,8 @@ export const CatalogProviderSchema = z.object({
   /** True only when usage is known and the reported window is still spent. */
   spent: z.boolean(),
   models: z.array(CatalogModelSchema),
+  /** Agent permission modes this provider offers; empty when it reports none. */
+  modes: z.array(z.object({ id: z.string(), label: z.string(), isDefault: z.boolean() })),
 });
 
 /** Paseo's providers and models, with the usage needed to keep spent accounts out of the picker. */

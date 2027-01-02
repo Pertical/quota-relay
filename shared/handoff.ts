@@ -2,15 +2,18 @@ import { z } from "zod";
 
 /**
  * One fallback target, written as `provider` or `provider/model`, with an optional thinking level
- * after it: `codex/gpt-5 (high)`. Without a level, the model runs at its own default.
+ * after it (`codex/gpt-5 (high)`) and an optional agent mode after that (`claude [bypassPermissions]`).
+ * Without a level or mode, the model runs at the provider's defaults.
  */
-export type FallbackTarget = { provider: string; model: string | null; thinking?: string };
+export type FallbackTarget = { provider: string; model: string | null; thinking?: string; mode?: string };
 
 /**
  * The level is set off by a space and parentheses because model ids already use the usual
  * separators: `claude-opus[1m]`, `name@20260101`, `vendor/model:free`.
  */
 const THINKING_SUFFIX = /\s+\(([^()\s]+)\)$/;
+/** The mode is set off by a space and square brackets; model ids may use brackets without a space. */
+const MODE_SUFFIX = /\s+\[([^\[\]\s]+)\]$/;
 
 /**
  * Parses the comma-separated chain from settings; blank entries are dropped. Order is priority.
@@ -21,13 +24,16 @@ export function parseChain(value: string): FallbackTarget[] {
     .map((part) => part.trim())
     .filter((part) => part.length > 0)
     .map((part): FallbackTarget => {
-      const thinking = THINKING_SUFFIX.exec(part)?.[1];
-      const selector = part.replace(THINKING_SUFFIX, "");
+      const mode = MODE_SUFFIX.exec(part)?.[1];
+      const withoutMode = mode ? part.replace(MODE_SUFFIX, "") : part;
+      const thinking = THINKING_SUFFIX.exec(withoutMode)?.[1];
+      const selector = thinking ? withoutMode.replace(THINKING_SUFFIX, "") : withoutMode;
       const slash = selector.indexOf("/");
       return {
         provider: slash === -1 ? selector : selector.slice(0, slash).trim(),
         model: slash === -1 ? null : selector.slice(slash + 1).trim() || null,
         ...(thinking ? { thinking } : {}),
+        ...(mode ? { mode } : {}),
       };
     })
     .filter((target) => target.provider.length > 0);
@@ -91,9 +97,10 @@ export function targetSelector(target: FallbackTarget): string {
   return target.model ? `${target.provider}/${target.model}` : target.provider;
 }
 
-/** The target as settings and history show it: the selector, plus its thinking level when one is set. */
+/** The target as settings and history show it: the selector, plus its thinking level and mode when set. */
 export function formatTarget(target: FallbackTarget): string {
-  return target.thinking ? `${targetSelector(target)} (${target.thinking})` : targetSelector(target);
+  const withThinking = target.thinking ? `${targetSelector(target)} (${target.thinking})` : targetSelector(target);
+  return target.mode ? `${withThinking} [${target.mode}]` : withThinking;
 }
 
 /** Writes targets back to the comma-separated settings form. */

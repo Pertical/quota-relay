@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+- **Choose the new agent's mode.** Each account in the fallback list has a **Mode** selector with
+  the provider's modes (such as Claude's Bypass, Auto, Accept Edits, Always Ask and Plan, or Codex's
+  Full Access and Auto-review). Without a choice the provider default applies, so picking a mode
+  like Bypass or Auto lets a handoff continue without waiting on approval prompts. The text form
+  writes it as `[mode]` after the account, for example `claude [bypassPermissions]`.
+- **Retry hardening from the second review.** A limit stop that lands while a continue is being
+  sent now counts that attempt toward the cap; an archived replacement unlocks its original even
+  while its handoff row still exists; explicit reset clocks and dates outrank retry hints and
+  `UTC+8`/`GMT-5` offsets parse; a review turn that fires before send resolves is still recognized;
+  stale provider-stamped room reports cannot clear a spent cooldown or wake a waiting agent;
+  model-scoped limits during review wait for the stated reset and heuristic limit prose no longer
+  archives the replacement; model scoping is consistent across cooldowns and usage windows; and a
+  multi-hop chain returns only to its original session when all quotas are back, archiving the
+  whole replacement chain together.
+- **Client and listing fixes.** Settings text fields no longer lose their initial value when the
+  provider picker falls back to manual entry, and unsaved text is restored on the next open if
+  closing the screen hits a save conflict; Arabic settings mirror right-to-left; live updates
+  work even when the sidebar row is hidden and badges poll as a fallback; overdue badges say
+  "Resumes due"; list failures show an error; French and Brazilian Portuguese switch buttons are
+  translated; and every locale points to Settings → Plugins → Quota Relay.
 - **Catches surprise resets.** When quota comes back before the stated reset, such as a holiday reset
   or a reset card, a waiting agent continues then instead of waiting out the original time. It is
   noticed when Paseo's usage data goes from used up to quota left, or when another agent finishes a

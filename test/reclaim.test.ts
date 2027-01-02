@@ -1052,3 +1052,127 @@ test("tick and resumeNow unlock when the replacement behind a leftover marker is
   assert.equal(manualFake.sent.length, 1);
   assert.ok(manualFake.metadata.some((row) => row.agentId === "agent-a" && row.patch[HANDED_OFF_KEY] === null));
 });
+
+test("a fast completed review that fires before send resolves still archives the replacement", async () => {
+  const path = join(dir, "fast-review-race.json");
+  await writeJobs([handoffJob()], path);
+  const base = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  let engine!: ReturnType<typeof createEngine>;
+  const api: EngineApi = {
+    ...base.api,
+    agents: {
+      ...base.api.agents,
+      ref: (id) => ({
+        ...base.api.agents.ref(id),
+        send: async (text) => {
+          base.sent.push({ agentId: id, text });
+          if (id === "agent-a") await engine.onTurnAfter(api, reviewEvent({ kind: "completed" }));
+        },
+      }),
+    },
+  };
+  engine = engineAt(path);
+
+  await engine.tick(api);
+
+  assert.deepEqual(base.archived, ["agent-b"]);
+  assert.deepEqual(await readJobs(path), []);
+  assert.equal(base.sent.length, 1);
+  assert.ok((await readHistory(`${path}.history`)).some((row) => row.outcome === "reclaimed"));
+});
+
+test("a model-scoped Antigravity limit during review waits for its stated reset", async () => {
+  const path = join(dir, "review-model-limit.json");
+  await writeJobs([handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString() })], path);
+  const { api, archived } = fakeApi({
+    "agent-a": { provider: "antigravity", status: "idle" },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+  const event: TurnEvent = {
+    agent: { id: "agent-a", provider: "antigravity", title: "Task", workspaceId: "wks", metadata: { [HANDED_OFF_KEY]: "agent-b" } },
+    turnId: "turn-review",
+    outcome: {
+      kind: "failed",
+      error: { message: "5-hour third-party usage limit reached. Resets in 4 hours." },
+    },
+  };
+
+  await engine.onTurnAfter(api, event);
+
+  assert.equal(archived.length, 0);
+  const [stored] = await readJobs(path);
+  assert.ok(stored.returnedAt);
+  assert.equal(stored.returnAttempts, 1);
+  assert.ok(Date.parse(stored.returnRetryAt ?? "") > Date.now() + 3 * 3_600_000);
+});
+
+test("heuristic limit prose during a completed review does not archive the replacement", async () => {
+  const path = join(dir, "review-heuristic-limit.json");
+  await writeJobs([handoffJob({ returnedAt: new Date(Date.now() - 600_000).toISOString() })], path);
+  const { api, archived } = fakeApi({
+    "agent-a": {
+      provider: "claude",
+      status: "idle",
+      entries: [entry({ type: "assistant_message", text: "You've hit your usage limit. Try again in 2 hours." }, "turn-review")],
+    },
+    "agent-b": { provider: "copilot/auto", status: "idle" },
+  });
+  const engine = engineAt(path);
+
+  await engine.onTurnAfter(api, reviewEvent({ kind: "completed" }));
+
+  assert.equal(archived.length, 0);
+  const [stored] = await readJobs(path);
+  assert.ok(stored.returnedAt);
+  assert.ok(stored.returnRetryAt);
+});
+
+test("when all quotas return, only the root handoff returns and the chain is archived together", async () => {
+  const path = join(dir, "multi-hop-root-return.json");
+  const sentAt = new Date(Date.now() - 3_600_000).toISOString();
+  await writeJobs(
+    [
+      handoffJob({ agentId: "agent-a", provider: "claude", handoffAgentId: "agent-b", sentAt }),
+      handoffJob({ agentId: "agent-b", provider: "codex", handoffAgentId: "agent-c", sentAt }),
+    ],
+    path,
+  );
+  const { api, sent, archived } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "codex", status: "idle" },
+    "agent-c": { provider: "deepseek-harness-native", status: "idle" },
+  });
+  const engine = engineAt(path, settings({ maxHops: 2 }));
+
+  await engine.tick(api);
+
+  assert.deepEqual(sent.map((row) => row.agentId), ["agent-a"], "the intermediate replacement is not sent a review");
+  assert.match(sent[0].text, /deepseek-harness-native/);
+  const afterReturn = await readJobs(path);
+  assert.ok(afterReturn.find((row) => row.agentId === "agent-a")?.returnedAt);
+  assert.equal(afterReturn.find((row) => row.agentId === "agent-b")?.returnedAt, null);
+
+  await engine.onTurnAfter(api, reviewEvent({ kind: "completed" }));
+
+  assert.deepEqual(archived.sort(), ["agent-b", "agent-c"]);
+  assert.deepEqual(await readJobs(path), []);
+});
+
+test("an archived replacement removes its handoff row and unlocks the source even with auto-return off", async () => {
+  const path = join(dir, "handoff-row-archived.json");
+  await writeJobs([handoffJob()], path);
+  const { api, metadata } = fakeApi({
+    "agent-a": { provider: "claude", status: "idle" },
+    "agent-b": { provider: "copilot/auto", archivedAt: new Date().toISOString() },
+  });
+  const engine = engineAt(path, settings({ reclaimAfterReset: false }));
+
+  await engine.tick(api);
+
+  assert.deepEqual(await readJobs(path), []);
+  assert.ok(metadata.some((row) => row.agentId === "agent-a" && row.patch[HANDED_OFF_KEY] === null));
+});

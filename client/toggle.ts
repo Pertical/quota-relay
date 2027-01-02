@@ -21,8 +21,8 @@ const DEFAULT_LABELS: ToggleLabels = {
   handoffsPaused: "Paused while automatic resumes are off",
   handoffsNeedResumes: "Off — turn on automatic resumes first",
   handoffsOff: "Off — stopped agents wait for their reset",
-  handoffsNeedAccounts: "On — add accounts in Settings → Quota Relay",
-  handoffsZeroHops: "On — maximum handoffs is 0 in Settings → Quota Relay",
+  handoffsNeedAccounts: "On — add accounts in Settings → Plugins → Quota Relay",
+  handoffsZeroHops: "On — maximum handoffs is 0 in Settings → Plugins → Quota Relay",
   handoffsOn: (providers) => `On · ${providers}`,
 };
 

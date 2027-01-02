@@ -1216,6 +1216,40 @@ test("a limit stop that lands while a continue is being sent is still handed off
   assert.ok((await readJobs(path)).some((row) => row.kind === "handoff"));
 });
 
+test("a limit stop during an in-flight continue counts the attempt toward the cap", async () => {
+  const path = join(dir, "stop-during-send-cap.json");
+  await writeJobs([job({ agentId: "agent-cap", attempts: 2 })], path);
+  let engine!: ReturnType<typeof createEngine>;
+  let hook: Promise<void> | null = null;
+  const api: EngineApi = {
+    agents: {
+      ref: () => ({
+        refresh: async () => ({ agent: { status: "idle", lastUserMessageAt: "2026-11-25T01:00:00.000Z" } }),
+        send: async () => {
+          hook = engine.onTurnAfter(api, {
+            agent: { id: "agent-cap", provider: "claude", title: "T", workspaceId: "wks-1", metadata: {} },
+            turnId: "turn-cap",
+            outcome: { kind: "failed", error: { message: "You've hit your usage limit. Try again in 3 hours." } },
+          });
+          await hook;
+        },
+        timeline: { refetch: async () => ({ entries: [] }) },
+      }),
+    },
+  };
+  engine = createEngine(async () => settings(), {
+    jobs: path,
+    accounts: `${path}.accounts`,
+    history: `${path}.history`,
+  });
+
+  await engine.tick(api);
+  await hook;
+
+  assert.deepEqual(await readJobs(path), [], "the third failed send reaches the attempt cap");
+  assert.equal((await readHistory(`${path}.history`))[0]?.outcome, "gave-up");
+});
+
 test("a due resume whose timeline stays unreadable is dropped after an hour, with the reason", async () => {
   const path = join(dir, "unreadable.json");
   await writeJobs([job({ agentId: "agent-u", dueAt: new Date(Date.now() - 2 * 3_600_000).toISOString() })], path);

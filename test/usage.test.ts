@@ -231,3 +231,27 @@ test("reconcileAccountsWithUsage clears stale cooldowns only from fresh refilled
   });
   assert.deepEqual(reconcileAccountsWithUsage(base, otherProduct, now), {});
 });
+
+test("model-scoped reconciliation recognises Flash, Spark, and Fable windows", () => {
+  const now = new Date("2026-12-23T14:00:00.000Z");
+  const updatedAt = "2026-12-23T13:50:00.000Z";
+  const base = {
+    antigravity: {
+      resetAt: "2026-12-23T17:20:00.000Z",
+      scope: "model" as const,
+      updatedAt,
+      model: "gemini-4-flash",
+    },
+  };
+  const refilled = parseUsage({
+    fetchedAt: "2026-12-23T13:55:00.000Z",
+    providers: [
+      {
+        providerId: "antigravity",
+        status: "available",
+        windows: [{ id: "gemini-5h", label: "Gemini Flash · 5h", remainingPct: 80 }],
+      },
+    ],
+  });
+  assert.deepEqual(reconcileAccountsWithUsage(base, refilled, now), {});
+});

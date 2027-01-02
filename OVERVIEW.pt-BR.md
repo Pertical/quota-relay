@@ -26,7 +26,8 @@ No celular, o Quota Relay fica na barra lateral em **Plugins**. O Paseo pedirá 
 - **Retomadas automáticas**: interruptor principal. Ativado por padrão.
 - **Retomar também após falha de conexão**: tenta o mesmo agente novamente após cerca de 1, 3, 10 e 30 minutos. Nunca troca de conta.
 - **Trocar de conta em vez de esperar** (**Transferências automáticas** na tela Quota Relay): move a tarefa para a próxima conta com cota.
-- **Contas**: ordem de tentativa, modelo e nível de raciocínio. Contas esgotadas ou abaixo de 5% são puladas; sem dados de uso, assumem-se disponíveis.
+- **Contas**: ordem de tentativa, modelo, nível de raciocínio e modo do agente. Contas esgotadas ou abaixo de 5% são puladas; sem dados de uso, assumem-se disponíveis.
+- **Modo do agente** (por conta): modo de permissão do novo agente, como Bypass ou Auto, para que a transferência continue sem esperar confirmações. Sem escolha, vale o modo padrão do provedor.
 - **Preferir a conta com mais cota**: usa os dados de uso do Paseo em vez da ordem da lista.
 - **Máximo de transferências por tarefa**: uma por padrão.
 - **Voltar à sessão original após a renovação**: envia automaticamente uma revisão para o agente original. Você também pode tocar em **Voltar** em qualquer tarefa movida.
@@ -53,6 +54,6 @@ No celular, o Quota Relay fica na barra lateral em **Plugins**. O Paseo pedirá 
 ## Limites
 
 - A cota não pode ser checada antes, então uma retomada pode chegar cedo e contar como uma tentativa.
-- A transferência inicia um novo agente a partir de um resumo, usando o modo de permissões padrão do novo provedor.
+- A transferência inicia um novo agente a partir de um resumo, usando o modo escolhido para essa conta ou o modo de permissões padrão do novo provedor.
 - Após reiniciar o daemon, as retomadas pendentes começam assim que um app Paseo se conecta.
 - Cobre apenas o daemon onde está instalado. Instale em cada host desejado; a tela exibirá um seletor de host.

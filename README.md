@@ -31,12 +31,14 @@ Nothing to set up. When an agent hits a usage limit, it appears in the **Quota R
 under its project and current session name, with the time it will continue. You can resume it now
 or cancel.
 
-To move tasks to another account instead of waiting, open **Settings → Quota Relay**, turn on
+To move tasks to another account instead of waiting, open **Settings → Plugins → Quota Relay**, turn on
 **Switch account instead of waiting**, and add accounts in the order to try. Once accounts are set
 up, you can also turn **Automatic handoffs** on or off right from the **Quota Relay** screen. Each account is
 chosen from Paseo's providers and models. Only providers with quota left, or relays that don't
 report usage, are offered. Each model shows what is left for it, since some providers meter their
-models separately. Each account also has a **Thinking level**, when its model offers a choice.
+models separately. Each account also has a **Thinking level**, when its model offers a choice, and
+a **Mode** (for example Claude's Bypass or Auto mode) so a handoff can keep working without waiting
+for permission prompts. Without a chosen mode, the provider's default applies.
 
 When a task has moved, its card under **Handed off** has **Return**, **Open new**, **Original** and **Dismiss**.
 **Return** asks the original session to review the replacement's work. Turn on **Return to the
@@ -55,8 +57,8 @@ Workspaces with waiting, unconfirmed, or handed-off sessions also show a compact
 the sidebar, updated live over a plugin subscription.
 
 If Paseo's provider list can't be read, the same field accepts the text form: provider ids in
-order, with `/model` to pick a model and a thinking level in parentheses after a space, as in
-`claude-work, codex/gpt-5 (high)`.
+order, with `/model` to pick a model, a thinking level in parentheses after a space, and an agent
+mode in square brackets after a space, as in `claude-work [bypassPermissions], codex/gpt-5 (high) [auto]`.
 
 ## How it behaves
 
@@ -153,7 +155,8 @@ would be poll-based and less precise than the per-daemon hook.
 - A handoff can't carry the provider session. The new agent starts from the brief, not the
   transcript, so it may repeat some work.
 - The new agent starts in the workspace root and is told which folder to continue in.
-- The new agent uses the target provider's default permission mode, not the stopped agent's.
+- The new agent uses the mode chosen for that account, or the target provider's default permission
+  mode, not the stopped agent's.
 - The return prompt is a brief, not the replacement's transcript. It names the edited files, but
   reasoning that stayed in the replacement's conversation is not copied.
 - Archiving a replacement preserves its history and the files in the workspace. It stops the

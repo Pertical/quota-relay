@@ -20,6 +20,7 @@ import { useAutosave } from "./autosave";
 import { formatCountdown } from "./format";
 import { isCjkLocale, isRtlLocale, localizeError, localizeHistoryDetail, localizeScope, useRelayI18n } from "./i18n";
 import { handoffToggleDetail, resumeToggleDetail } from "./toggle";
+import { useRelayUpdates } from "./useRelayUpdates";
 
 /** Shared with the sidebar row and workspace badges, so all read one query instead of polling twice. */
 export const RELAY_LIST_KEY = ["quota-relay", "list"] as const;
@@ -52,6 +53,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   const settings = useSettings(relaySettings);
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
+  useRelayUpdates(QUERY_KEY);
 
   const data = useQuery({ queryKey: QUERY_KEY, queryFn: () => list({}), refetchInterval: 15_000 });
   const invalidate = () => void queryClient.invalidateQueries({ queryKey: QUERY_KEY });
@@ -222,6 +224,11 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
   }, [theme, layout.compact, rtl, cjk]);
 
   const jobs = data.data?.jobs ?? [];
+  const replacementIds = new Set(
+    jobs
+      .filter((job) => job.kind === "handoff" && job.handoffAgentId)
+      .map((job) => job.handoffAgentId as string),
+  );
   const accounts = (data.data?.accounts ?? []).filter((account) => account.cooling);
   const coolingByProvider = new Map(accounts.map((account) => [account.provider, account]));
   const history = data.data?.history ?? [];
@@ -236,6 +243,7 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
     <ScrollView style={styles.screen} contentContainerStyle={styles.body}>
       <Text style={styles.title}>{t("title")}</Text>
       <Text style={styles.hint}>{t("screen.intro")}</Text>
+      {data.isError ? <Text style={styles.danger}>{t("screen.daemonError")}</Text> : null}
 
       <View style={styles.row}>
         <View style={styles.rowText}>
@@ -478,7 +486,10 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
                     })()}
             </Text>
             <View style={styles.actions}>
-              {!job.handoffAgentId || job.reviewedAt || (job.returnedAt && !job.returnRetryAt) ? null : (
+              {replacementIds.has(job.agentId) ||
+              !job.handoffAgentId ||
+              job.reviewedAt ||
+              (job.returnedAt && !job.returnRetryAt) ? null : (
                 <Pressable
                   accessibilityRole="button"
                   accessibilityLabel={t("screen.returnLabel", { name: sessionName(job) })}
@@ -508,14 +519,16 @@ export function RelayScreen({ theme, layout, navigation }: PluginScreenProps) {
                   <Text style={styles.buttonText}>{t("screen.original")}</Text>
                 </Pressable>
               ) : null}
-              <Pressable
-                accessibilityRole="button"
-                accessibilityLabel={t("screen.dismissLabel", { name: sessionName(job) })}
-                style={styles.button}
-                onPress={() => cancelJob.mutate({ agentId: job.agentId, kind: "handoff" })}
-              >
-                <Text style={styles.danger}>{t("screen.dismiss")}</Text>
-              </Pressable>
+              {replacementIds.has(job.agentId) ? null : (
+                <Pressable
+                  accessibilityRole="button"
+                  accessibilityLabel={t("screen.dismissLabel", { name: sessionName(job) })}
+                  style={styles.button}
+                  onPress={() => cancelJob.mutate({ agentId: job.agentId, kind: "handoff" })}
+                >
+                  <Text style={styles.danger}>{t("screen.dismiss")}</Text>
+                </Pressable>
+              )}
             </View>
           </View>
         ))}

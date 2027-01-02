@@ -26,7 +26,8 @@ Sur téléphone, Quota Relay apparaît dans la barre latérale sous **Plugins**.
 - **Reprise automatique** : interrupteur principal. Activé par défaut.
 - **Reprendre aussi après une coupure réseau** : réessaie le même agent après environ 1, 3, 10 puis 30 minutes, sans jamais changer de compte.
 - **Changer de compte plutôt qu'attendre** (**Transferts automatiques** sur l'écran Quota Relay) : déplace la tâche vers le compte suivant encore disponible.
-- **Comptes** : ordre, modèle et niveau de réflexion. Un compte épuisé ou sous 5 % est ignoré ; sans données d'usage, il est supposé disponible.
+- **Comptes** : ordre, modèle, niveau de réflexion et mode de l'agent. Un compte épuisé ou sous 5 % est ignoré ; sans données d'usage, il est supposé disponible.
+- **Mode de l'agent** (par compte) : mode d'autorisation du nouvel agent, comme Bypass ou Auto, pour qu'un transfert continue sans attendre de confirmation. Sans choix, le mode par défaut du fournisseur s'applique.
 - **Privilégier le compte avec le plus de quota** : utilise les données d'usage de Paseo au lieu de l'ordre de la liste.
 - **Transferts maximum par tâche** : un par défaut.
 - **Revenir à la session d'origine après réinitialisation** : envoie automatiquement une demande de relecture à l'agent d'origine. Le bouton **Retour** permet aussi de le faire manuellement.
@@ -53,6 +54,6 @@ Sur téléphone, Quota Relay apparaît dans la barre latérale sous **Plugins**.
 ## Limites
 
 - Le quota ne peut pas être vérifié à l'avance : une reprise peut partir trop tôt et compter comme un essai.
-- Un transfert démarre un nouvel agent à partir d'un résumé et utilise le mode de permissions par défaut du nouveau fournisseur.
+- Un transfert démarre un nouvel agent à partir d'un résumé et utilise le mode choisi pour ce compte ou le mode de permissions par défaut du nouveau fournisseur.
 - Après un redémarrage du daemon, les reprises en attente démarrent dès qu'une app Paseo s'y connecte.
 - Couvre uniquement le daemon où il est installé. Installez-le sur chaque hôte concerné ; l'écran affichera un sélecteur d'hôte.

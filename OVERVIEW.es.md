@@ -26,7 +26,8 @@ En móvil, Quota Relay aparece en la barra lateral bajo **Plugins**. Paseo te pe
 - **Reanudaciones automáticas**: interruptor principal. Activado por defecto.
 - **Reanudar también tras un fallo de conexión**: reintenta el mismo agente tras unos 1, 3, 10 y 30 minutos. Nunca cambia de cuenta.
 - **Cambiar de cuenta en lugar de esperar** (**Transferencias automáticas** en la pantalla de Quota Relay): mueve la tarea a la siguiente cuenta con cuota.
-- **Cuentas**: orden de intento, modelo y nivel de razonamiento. Las cuentas agotadas o por debajo del 5 % se omiten; las que no informan uso se consideran disponibles.
+- **Cuentas**: orden de intento, modelo, nivel de razonamiento y modo del agente. Las cuentas agotadas o por debajo del 5 % se omiten; las que no informan uso se consideran disponibles.
+- **Modo del agente** (por cuenta): modo de permisos del nuevo agente, como Bypass o Automático, para que una transferencia siga sin esperar confirmaciones. Si no se elige, usa el modo predeterminado del proveedor.
 - **Preferir la cuenta con más cuota restante**: usa los datos de uso de Paseo en lugar del orden de la lista.
 - **Máximo de transferencias por tarea**: una por defecto.
 - **Volver a la sesión original tras el reinicio**: envía automáticamente una revisión al agente original. También puedes pulsar **Volver** en cualquier tarea transferida.
@@ -53,6 +54,6 @@ En móvil, Quota Relay aparece en la barra lateral bajo **Plugins**. Paseo te pe
 ## Límites
 
 - La cuota no se puede comprobar por adelantado, así que una reanudación puede adelantarse y consumir un intento.
-- La transferencia inicia un agente nuevo desde un resumen, no la sesión completa, por lo que puede repetir algo de trabajo y usa el modo de permisos predeterminado del nuevo proveedor.
+- La transferencia inicia un agente nuevo desde un resumen, no la sesión completa, por lo que puede repetir algo de trabajo y usa el modo elegido para esa cuenta o el modo de permisos predeterminado del nuevo proveedor.
 - Tras reiniciar el daemon, las reanudaciones pendientes comienzan en cuanto una app de Paseo se conecta.
 - Cubre únicamente el daemon donde está instalado. Instálalo en cada host que quieras cubrir; la pantalla mostrará un selector de host.

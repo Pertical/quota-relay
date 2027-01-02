@@ -230,3 +230,26 @@ test("bare UTC/GMT zones, reset-prefixed relative clauses, and quoted structured
   assert.equal(isLimitNotice("    Rate limit exceeded"), false);
   assert.equal(isStructuredLimit("    Rate limit exceeded"), true);
 });
+
+test("explicit reset clauses outrank retry hints, and fixed UTC/GMT offsets are honoured", () => {
+  const now = new Date("2027-01-02T00:00:00.000Z");
+  assert.equal(
+    parseResetAt("Retry in 1 minute. Resets in 2 hours.", now)?.toISOString(),
+    "2027-01-02T02:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Retry after 60 seconds. Resets 3pm (UTC)", now)?.toISOString(),
+    "2027-01-02T15:00:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("Rate limit: 60 requests in 1 minute. Resets at 03:30 UTC", now)?.toISOString(),
+    "2027-01-02T03:30:00.000Z",
+  );
+  assert.equal(
+    parseResetAt("resets at 3pm (UTC), try again in 2 hours", now)?.toISOString(),
+    "2027-01-02T15:00:00.000Z",
+  );
+  assert.equal(parseResetAt("resets 3pm utc", now)?.toISOString(), "2027-01-02T15:00:00.000Z");
+  assert.equal(parseResetAt("resets 3pm GMT+8", now)?.toISOString(), "2027-01-02T07:00:00.000Z");
+  assert.equal(parseResetAt("resets 3pm (UTC-5)", now)?.toISOString(), "2027-01-02T20:00:00.000Z");
+});

@@ -75,6 +75,17 @@ test("the chain serializes back to the settings form", () => {
   assert.equal(formatChain([]), "");
 });
 
+test("agent modes are stored after the thinking suffix and ignored inside model ids", () => {
+  const chain = "claude [bypassPermissions], codex/gpt-5 (high) [auto], copilot/auto";
+  assert.deepEqual(parseChain(chain), [
+    { provider: "claude", model: null, mode: "bypassPermissions" },
+    { provider: "codex", model: "gpt-5", thinking: "high", mode: "auto" },
+    { provider: "copilot", model: "auto" },
+  ]);
+  assert.equal(formatChain(parseChain(chain)), chain);
+  assert.deepEqual(parseChain("claude/claude-opus-5[1m]"), [{ provider: "claude", model: "claude-opus-5[1m]" }]);
+});
+
 test("the return brief tells the source to review the replacement's work, not redo it", () => {
   const prompt = returnPrompt({
     replacementProvider: "copilot/auto",

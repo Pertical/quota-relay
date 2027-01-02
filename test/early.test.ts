@@ -383,3 +383,58 @@ test("an Antigravity cooldown with a known model stays when refresh fails to rep
   await createEngine(async () => settings, store).onTurnAfter(apiFor({ models: {}, entries, sent: [] }), event);
   assert.ok((await readAccounts(store.accounts)).antigravity);
 });
+
+test("a stale provider-stamped room report does not clear a spent cooldown or wake a waiting agent", async () => {
+  const now = new Date("2027-01-02T00:00:00.000Z");
+  const account = {
+    codex: {
+      resetAt: "2027-01-02T03:00:00.000Z",
+      scope: "weekly" as const,
+      updatedAt: "2027-01-01T23:00:00.000Z",
+      model: "gpt-6",
+      seenSpent: true,
+    },
+  };
+  const stale = parseUsage({
+    providers: [
+      {
+        providerId: "codex",
+        status: "available",
+        fetchedAt: "2027-01-01T22:00:00.000Z",
+        windows: [{ id: "weekly", label: "Weekly", remainingPct: 80, resetsAt: "2027-01-02T03:00:00.000Z" }],
+      },
+    ],
+  });
+  assert.equal(reconcileAccountsWithUsage(account, stale, now), account);
+
+  const store = stores("stale-provider-room");
+  await writeJobs([waiting({ seenSpent: true, dueAt: ahead(24 * HOUR) })], store.jobs);
+  const makeUsage = (fetchedAt: string) => ({
+    providers: [
+      {
+        providerId: "codex",
+        status: "available",
+        fetchedAt,
+        windows: [{ id: "weekly", label: "Weekly", remainingPct: 80, resetsAt: ahead(24 * HOUR) }],
+      },
+    ],
+  });
+  await tick(store, { usage: makeUsage(ago(3 * HOUR)), sent: [] });
+  assert.equal(isSoon((await readJobs(store.jobs))[0]), false, "an older provider report is not proof");
+  await tick(store, { usage: makeUsage(ago(10_000)), sent: [] });
+  assert.equal(isSoon((await readJobs(store.jobs))[0]), true, "a fresh report wakes the agent");
+});
+
+test("a Sonnet turn does not clear an Opus cooldown even when its scope is weekly", async () => {
+  const store = stores("claude-opus-weekly-scope");
+  await writeAccounts(
+    { claude: { resetAt: ahead(2 * HOUR), scope: "weekly", updatedAt: ago(2 * HOUR), model: "claude-opus-5-6" } },
+    store.accounts,
+  );
+  const [event, entries] = finished("claude", ago(HOUR));
+  await createEngine(async () => settings, store).onTurnAfter(
+    apiFor({ models: { other: "claude-sonnet-5-5" }, entries, sent: [] }),
+    event,
+  );
+  assert.ok((await readAccounts(store.accounts)).claude);
+});

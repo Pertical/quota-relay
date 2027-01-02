@@ -23,6 +23,8 @@ import { useRelayI18n } from "./i18n";
 
 /** The select's value for "no level chosen". Levels are ids such as `high`, so this cannot be one. */
 const DEFAULT_THINKING = "(default)";
+/** The select's value for "no mode chosen"; the provider's default mode applies. */
+const DEFAULT_MODE = "(default)";
 
 const MAX_CHAIN_CHARS = 400;
 const MAX_NOTE_CHARS = 2000;
@@ -35,11 +37,16 @@ interface Draft {
   note?: string;
 }
 
+/** Text from a closed screen whose close-time flush may have lost a save conflict. */
+const leftoverDraft: Draft = {};
+
 /** Which account row the picker is editing, and which provider step it is on. */
 type Chooser = { index: number | null };
 
 export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
-  const { t } = useRelayI18n();
+  const { t, locale } = useRelayI18n();
+  const rtl = /^ar(?:[-_]|$)/i.test(locale);
+  const writingDirection = rtl ? ("rtl" as const) : ("ltr" as const);
   const settings = useSettings(relaySettings);
   const checkChain = useRpc(checkChainRpc);
   const providerCatalog = useRpc(providerCatalogRpc);
@@ -47,7 +54,12 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   const chain = useRef<SettingsInputHandle>(null);
   const note = useRef<SettingsInputHandle>(null);
   const [chooser, setChooser] = useState<Chooser | null>(null);
-  const [draft, setDraft] = useState<Draft>({});
+  const [draft, setDraft] = useState<Draft>(() => {
+    const restored = { ...leftoverDraft };
+    delete leftoverDraft.chain;
+    delete leftoverDraft.note;
+    return restored;
+  });
   const { pending, change, flush } = useAutosave<Settings>(settings, (ok, changed) => {
     if (!ok) toast.show(t("settings.saveFailed"), { variant: "error" });
     // A switch shows its own state; the list and the text fields need to say they were saved.
@@ -147,6 +159,11 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
   useEffect(
     () => () => {
       const { patch } = unsaved.current.draftPatch(unsaved.current.draft);
+      for (const key of ["chain", "note"] as const) {
+        const value = unsaved.current.draft[key];
+        if (value === undefined) delete leftoverDraft[key];
+        else leftoverDraft[key] = value;
+      }
       if (Object.keys(patch).length > 0) unsaved.current.flush(patch);
     },
     [],
@@ -163,28 +180,30 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
 
   if (settings.status !== "ready") {
     return (
-      <SettingsSection title={t("title")}>
-        <SettingsCard>
-          <Text style={{ color: theme.colors.foreground }}>
-            {settings.status === "loading" ? t("settings.loading") : t("settings.unavailable")}
-          </Text>
-          {settings.status !== "loading" ? (
-            <SettingsAction
-              label={t("settings.settingsLabel")}
-              hint={settings.error}
-              actionLabel={confirmReset ? t("settings.tapAgainReset") : t("settings.reset")}
-              onPress={() => {
-                if (!confirmReset) {
-                  setConfirmReset(true);
-                  return;
-                }
-                setConfirmReset(false);
-                void settings.reset();
-              }}
-            />
-          ) : null}
-        </SettingsCard>
-      </SettingsSection>
+      <View style={{ direction: writingDirection }}>
+        <SettingsSection title={t("title")}>
+          <SettingsCard>
+            <Text style={{ color: theme.colors.foreground, writingDirection }}>
+              {settings.status === "loading" ? t("settings.loading") : t("settings.unavailable")}
+            </Text>
+            {settings.status !== "loading" ? (
+              <SettingsAction
+                label={t("settings.settingsLabel")}
+                hint={settings.error}
+                actionLabel={confirmReset ? t("settings.tapAgainReset") : t("settings.reset")}
+                onPress={() => {
+                  if (!confirmReset) {
+                    setConfirmReset(true);
+                    return;
+                  }
+                  setConfirmReset(false);
+                  void settings.reset();
+                }}
+              />
+            ) : null}
+          </SettingsCard>
+        </SettingsSection>
+      </View>
     );
   }
 
@@ -197,8 +216,8 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     borderRadius: 8,
     backgroundColor: theme.colors.surface2,
   };
-  const buttonText = { color: theme.colors.foreground, fontSize: 13 };
-  const removeText = { color: theme.colors.statusDanger, fontSize: 13 };
+  const buttonText = { color: theme.colors.foreground, fontSize: 13, writingDirection };
+  const removeText = { color: theme.colors.statusDanger, fontSize: 13, writingDirection };
   const saveRows = (next: FallbackTarget[]) => {
     const fallbackChain = formatChain(next);
     if (fallbackChain.length > MAX_CHAIN_CHARS) {
@@ -224,6 +243,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
       remainingPct: null,
       spent: false,
       models: [],
+      modes: [],
     };
 
   const accountLabel = (row: FallbackTarget): string => {
@@ -256,12 +276,38 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     ];
   };
 
+  /** The permission modes the row's provider offers, plus its provider default. */
+  const modeOptions = (row: FallbackTarget): Array<{ value: string; label: string }> => {
+    const modes = byProvider.get(row.provider)?.modes ?? [];
+    const unlisted = row.mode !== undefined && !modes.some((mode) => mode.id === row.mode);
+    if (modes.length === 0 && !unlisted) return [];
+    const standard = modes.find((mode) => mode.isDefault);
+    return [
+      {
+        value: DEFAULT_MODE,
+        label: standard ? t("settings.defaultModeNamed", { label: standard.label }) : t("settings.defaultMode"),
+      },
+      ...modes.map((mode) => ({ value: mode.id, label: mode.label })),
+      ...(unlisted && row.mode ? [{ value: row.mode, label: t("settings.notOffered", { level: row.mode }) }] : []),
+    ];
+  };
+
   const chooseThinking = (index: number, value: string) => {
     saveRows(
       rows.map((entry, at) => {
         if (at !== index) return entry;
         const { thinking: _previous, ...rest } = entry;
         return value === DEFAULT_THINKING ? rest : { ...rest, thinking: value };
+      }),
+    );
+  };
+
+  const chooseMode = (index: number, value: string) => {
+    saveRows(
+      rows.map((entry, at) => {
+        if (at !== index) return entry;
+        const { mode: _previous, ...rest } = entry;
+        return value === DEFAULT_MODE ? rest : { ...rest, mode: value };
       }),
     );
   };
@@ -353,12 +399,20 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
     // Keep the chosen level when the new model offers it too; levels differ from model to model.
     const level = chooserRow?.thinking;
     if (level && modelFor(row)?.thinking.some((entry) => entry.id === level)) row.thinking = level;
+    const mode = chooserRow?.mode;
+    if (
+      mode &&
+      (provider === chooserRow?.provider ||
+        byProvider.get(provider)?.modes.some((entry) => entry.id === mode))
+    ) {
+      row.mode = mode;
+    }
     saveRows(chooser.index === null ? [...rows, row] : rows.map((entry, index) => (index === chooser.index ? row : entry)));
     setChooser(null);
   };
 
   return (
-    <>
+    <View style={{ direction: writingDirection }}>
       <SettingsSection title={t("settings.resumeSection")}>
         <SettingsCard>
           <SettingsSwitch
@@ -390,6 +444,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
             <>
               {catalogLoading ? (
                 <SettingsInput
+                  key="accounts-loading"
                   label={t("settings.accountsLabel")}
                   hint={t("settings.accountsLoading")}
                   initialValue=""
@@ -429,6 +484,15 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                           onValueChange={(value) => chooseThinking(index, value)}
                         />
                       ) : null}
+                      {modeOptions(row).length > 0 ? (
+                        <SettingsSelect
+                          label={t("settings.modeLabel")}
+                          hint={t("settings.modeHint")}
+                          value={row.mode ?? DEFAULT_MODE}
+                          options={modeOptions(row)}
+                          onValueChange={(value) => chooseMode(index, value)}
+                        />
+                      ) : null}
                       {rows.length > 1 ? (
                         <SettingsSelect
                           label={t("settings.orderLabel")}
@@ -450,6 +514,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                 </>
               ) : (
                 <SettingsInput
+                  key="accounts-manual"
                   ref={chain}
                   label={t("settings.accountsLabel")}
                   hint={catalogUnavailable ? t("settings.accountsUnavailable") : t("settings.accountsManual")}
@@ -517,6 +582,7 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
           }}
         >
           <Modal.Content>
+            <View style={{ direction: writingDirection }}>
             {chooserProviders.map((provider) => {
               const current = provider.provider === chooserCurrentProvider;
               return (
@@ -548,9 +614,10 @@ export function RelaySettingsScreen({ theme }: PluginSurfaceProps) {
                 </SettingsSection>
               );
             })}
+            </View>
           </Modal.Content>
         </Modal>
       ) : null}
-    </>
+    </View>
   );
 }

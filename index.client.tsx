@@ -1,14 +1,15 @@
 import type { PluginClientContext, PluginSidebarItemProps, PluginWorkspaceRowBadgeItemProps } from "@getpaseo/plugin/client";
-import { useRpc, useSubscription } from "@getpaseo/plugin/client";
+import { useRpc } from "@getpaseo/plugin/client";
 import { SidebarRow, WorkspaceRowBadge } from "@getpaseo/plugin/client/ui";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { Platform } from "react-native";
 import { formatCountdown, workspaceBadgeInfo } from "./client/format";
 import { localizeError, relayMessages, useRelayI18n, type RelayTranslate } from "./client/i18n";
 import { RELAY_ICON } from "./client/icon";
 import { RelayScreen, RELAY_LIST_KEY } from "./client/screen";
 import { RelaySettingsScreen } from "./client/settings";
-import { handoffNowRpc, listRpc, updatesSubscription, waitingJobs } from "./shared/rpc";
+import { useRelayUpdates } from "./client/useRelayUpdates";
+import { handoffNowRpc, listRpc, waitingJobs } from "./shared/rpc";
 
 const SCREEN_ID = "quota-relay";
 const SETTINGS_ID = `${SCREEN_ID}-settings`;
@@ -31,10 +32,7 @@ function formatHandoffError(client: PluginClientContext, error: string | null): 
 function RelayItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
   const { t } = useRelayI18n();
   const list = useRpc(listRpc);
-  const queryClient = useQueryClient();
-  useSubscription(updatesSubscription, {}, () => {
-    void queryClient.invalidateQueries({ queryKey: RELAY_LIST_KEY });
-  });
+  useRelayUpdates(RELAY_LIST_KEY);
   const data = useQuery({
     queryKey: RELAY_LIST_KEY,
     queryFn: () => list({}),
@@ -55,10 +53,12 @@ function RelayItem({ currentScreen, openScreen }: PluginSidebarItemProps) {
 function RelayWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) {
   const { t } = useRelayI18n();
   const list = useRpc(listRpc);
+  useRelayUpdates(RELAY_LIST_KEY);
   const data = useQuery({
     queryKey: RELAY_LIST_KEY,
     queryFn: () => list({}),
     staleTime: 10_000,
+    refetchInterval: 30_000,
   });
   const info = data.data ? workspaceBadgeInfo(data.data.jobs, workspaceId) : null;
   if (!info) return null;
@@ -80,7 +80,7 @@ function RelayWorkspaceBadge({ workspaceId }: PluginWorkspaceRowBadgeItemProps) 
         ? t("badge.resumesCountIn", { count: info.count, countdown })
         : t("badge.resumesCount", { count: info.count });
     } else {
-      label = countdown ? t("badge.resumesIn", { countdown }) : t("badge.resumesSoon");
+      label = countdown ? t("badge.resumesIn", { countdown }) : t("badge.resumesDue");
     }
   } else if (info.kind === "reviewing") {
     label = t("badge.reviewing");

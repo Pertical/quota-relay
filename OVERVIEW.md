@@ -42,8 +42,11 @@ code on each device first.
 - **Also resume after a connection failure**: tries the same agent again after about 1, 3, 10, then
   30 minutes. Never switches accounts.
 - **Switch account instead of waiting** (**Automatic handoffs** on the Quota Relay screen): moves the task to the next account that is not out of quota.
-- **Accounts**: the order to try, each with its own model and thinking level. An account known to be
-  out, or under 5%, is skipped. One without usage data is assumed to have quota.
+- **Accounts**: the order to try, each with its own model, thinking level and agent mode. An account
+  known to be out, or under 5%, is skipped. One without usage data is assumed to have quota.
+- **Agent mode** (per account): the permission mode for the new agent, such as Bypass or Auto
+  mode, so a handoff can continue without waiting for approval prompts. The provider's default
+  applies when none is chosen.
 - **Prefer the account with the most quota left**: uses Paseo's usage data instead of list order.
 - **Maximum handoffs per task**: how many times one task may move. One by default.
 - **Return to the original session after its reset**: has the original agent review the
@@ -85,7 +88,7 @@ code on each device first.
 
 - Quota cannot be checked in advance, so a resume may arrive early. It counts as a try.
 - A handoff starts a new agent from a brief, not the full session, so it may repeat some work. It
-  uses the new provider's default permission mode.
+  uses the mode chosen for that account, or the new provider's default permission mode.
 - After a daemon restart, scheduled resumes start once a Paseo app connects to the daemon.
 - It covers the daemon it is installed on. Install it on each host whose agents you want covered; the
   screen then has a host picker.

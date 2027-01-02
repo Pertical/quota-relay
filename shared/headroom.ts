@@ -1,4 +1,5 @@
 import { targetSelector, type FallbackTarget } from "./handoff";
+import { modelFamilyNames } from "./limit";
 import type { UsageInfo, UsageWindowInfo } from "./usage";
 
 /** What Paseo's usage data says about running one provider and model right now. */
@@ -20,15 +21,15 @@ const OTHER_PRODUCT = /_surface_|completions|code[-_ ]?review/i;
 export function isOtherProductWindow(window: UsageWindowInfo): boolean {
   return OTHER_PRODUCT.test(`${window.id} ${window.label}`);
 }
-/** Names that tie a window to one model line, then to one vendor's models. The narrower name wins. */
-const MODEL_NAMES = /opus|sonnet|haiku|fable|spark|flash/gi;
+/** Names that tie a window to one vendor's models when no model family is named. */
 const VENDOR_NAMES = /gemini|claude|gpt|deepseek|grok|llama|qwen|kimi|glm|mistral/gi;
 
 /** The models a window is limited to, or none when it covers the whole account. */
 function windowNames(window: UsageWindowInfo): string[] {
   const text = `${window.id} ${window.label}`;
-  const names = text.match(MODEL_NAMES) ?? text.match(VENDOR_NAMES) ?? [];
-  return names.map((name) => name.toLowerCase());
+  const families = modelFamilyNames(text);
+  if (families.length > 0) return families;
+  return (text.match(VENDOR_NAMES) ?? []).map((name) => name.toLowerCase());
 }
 
 /** What is left in a window, optionally counting one whose reset has passed as refilled. */

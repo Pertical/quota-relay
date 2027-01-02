@@ -53,7 +53,7 @@ const DURATION_UNIT = "(?:weeks?|w|days?|d|hours?|hrs?|h|minutes?|mins?|m|second
 const DURATION_TOKEN = `\\d+(?:\\.\\d+)?\\s*${DURATION_UNIT}(?![a-z_])`;
 const RELATIVE_RESET = new RegExp(`\\b(?:within|in|after)\\s+((?:${DURATION_TOKEN}(?:[,\\s]+and\\s+|[,\\s]*))+)`, "gi");
 const RESET_RELATIVE_RESET = new RegExp(
-  `(?:resets?|renews?|available again|try again|retry)(?:\\s+(?:at|on|after))?[^.\\n]{0,40}\\b(?:within|in|after)\\s+((?:${DURATION_TOKEN}(?:[,\\s]+and\\s+|[,\\s]*))+)`,
+  `(?:resets?|renews?|available again)(?:\\s+(?:at|on|after))?[^.\\n]{0,40}\\b(?:within|in|after)\\s+((?:${DURATION_TOKEN}(?:[,\\s]+and\\s+|[,\\s]*))+)`,
   "gi",
 );
 const RELATIVE_PART = new RegExp(`(\\d+(?:\\.\\d+)?)\\s*(${DURATION_UNIT})(?![a-z_])`, "gi");
@@ -149,12 +149,25 @@ export function isSubscriptionLimit(message: string, code?: string, reset: Date 
 /** A limit notice also tells us what ran out: session window, weekly window, or one model. */
 export type LimitScope = "session" | "weekly" | "daily" | "model" | "unknown";
 
+/** Tokens that tie a usage window or model name to one model family. */
+const MODEL_FAMILY_TOKEN = /opus|sonnet|haiku|fable|spark|flash/gi;
+
+/** The model family names that appear in a window or notice, lowercased. */
+export function modelFamilyNames(text: string): string[] {
+  return (text.match(MODEL_FAMILY_TOKEN) ?? []).map((name) => name.toLowerCase());
+}
+
+/** True for a window or notice that names a model family (or the word model). */
+export function isModelWindowName(text: string): boolean {
+  return /opus|sonnet|haiku|fable|spark|flash|model/i.test(text);
+}
+
 export function limitScope(text: string): LimitScope {
   if (/\bthird-party usage limit\b/i.test(text)) return "model";
   if (/5-hour|five-hour|session|rolling/i.test(text)) return "session";
   if (/weekly/i.test(text)) return "weekly";
   if (/daily/i.test(text)) return "daily";
-  if (/opus|sonnet|haiku|model/i.test(text)) return "model";
+  if (isModelWindowName(text)) return "model";
   return "unknown";
 }
 
@@ -200,26 +213,56 @@ function absolute(text: string, now: Date): Date | null {
   return null;
 }
 
-/** The IANA zone a notice names, as in `resets 3pm (Asia/Tokyo)`. */
+function normalizeZone(raw: string): string | null {
+  const value = raw.trim();
+  const fixed = /^(UTC|GMT)(?:([+-])(\d{1,2})(?::?(\d{2}))?)?$/i.exec(value);
+  if (fixed) {
+    const base = fixed[1].toUpperCase();
+    if (!fixed[2]) return base === "GMT" ? "UTC" : base;
+    const hours = Number(fixed[3]);
+    const minutes = Number(fixed[4] ?? "0");
+    if (hours > 14 || minutes > 59) return null;
+    return `${base}${fixed[2]}${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
+  }
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: value });
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+/** A fixed UTC/GMT offset in milliseconds, or null for a named IANA zone. */
+function fixedOffsetMs(zone: string): number | null {
+  const match = /^(?:UTC|GMT)(?:([+-])(\d{1,2})(?::?(\d{2}))?)?$/i.exec(zone.trim());
+  if (!match) return null;
+  if (!match[1]) return 0;
+  const hours = Number(match[2]);
+  const minutes = Number(match[3] ?? "0");
+  if (hours > 14 || minutes > 59) return null;
+  return (match[1] === "-" ? -1 : 1) * (hours * 60 + minutes) * 60_000;
+}
+
+/** The IANA or fixed-offset zone a notice names, as in `resets 3pm (Asia/Tokyo)` or `3pm UTC+8`. */
 export function statedZone(text: string, after = 0): string | null {
   const valid: Array<{ zone: string; index: number }> = [];
-  for (const match of text.matchAll(/\(([A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z][A-Za-z0-9_+-]*)*)\)/g)) {
-    const zone = match[1];
-    try {
-      new Intl.DateTimeFormat("en-US", { timeZone: zone });
-      valid.push({ zone, index: match.index ?? 0 });
-    } catch {
-      // Not an IANA zone; a later parenthetical may still name one.
-    }
+  for (const match of text.matchAll(/\(([^()]+)\)/g)) {
+    const zone = normalizeZone(match[1]);
+    if (zone) valid.push({ zone, index: match.index ?? 0 });
   }
   const afterParen = valid.find((entry) => entry.index >= after);
   if (afterParen) return afterParen.zone;
-  const bare = /\b(UTC|GMT)\b/.exec(text.slice(after));
-  if (bare) return bare[1];
+  const bare = /\b(?:UTC|GMT)(?:[+-]\d{1,2}(?::?\d{2})?)?\b/i.exec(text.slice(after));
+  if (bare) {
+    const zone = normalizeZone(bare[0]);
+    if (zone) return zone;
+  }
   return valid[0]?.zone ?? null;
 }
 
 function offsetMs(zone: string, instant: Date): number {
+  const fixed = fixedOffsetMs(zone);
+  if (fixed !== null) return fixed;
   const parts = new Intl.DateTimeFormat("en-US", {
     timeZone: zone,
     hour12: false,
@@ -237,19 +280,9 @@ function offsetMs(zone: string, instant: Date): number {
 
 /** The wall-clock `hour:minute` on the current day in `zone`, as an instant. */
 function zonedInstant(zone: string, hour: number, minute: number, now: Date): Date {
-  const today = new Intl.DateTimeFormat("en-CA", { timeZone: zone, year: "numeric", month: "2-digit", day: "2-digit" })
-    .format(now)
-    .split("-")
-    .map(Number);
-  const build = (dayOffset: number): Date => {
-    const guess = Date.UTC(today[0], today[1] - 1, today[2] + dayOffset, hour, minute);
-    let candidate = new Date(guess - offsetMs(zone, new Date(guess)));
-    // The offset at the candidate can differ across a DST boundary; one refinement is enough.
-    candidate = new Date(guess - offsetMs(zone, candidate));
-    return candidate;
-  };
-  const first = build(0);
-  return first.getTime() > now.getTime() ? first : build(1);
+  const today = todayParts(zone, now);
+  const first = wallTime(zone, today.year, today.month, today.day, hour, minute);
+  return first.getTime() > now.getTime() ? first : wallTime(zone, today.year, today.month, today.day + 1, hour, minute);
 }
 
 const MONTHS: Record<string, number> = {
@@ -300,6 +333,8 @@ function validCalendarDate(year: number, month: number, day: number): boolean {
 
 function wallTime(zone: string | null, year: number, month: number, day: number, hour: number, minute: number): Date {
   if (zone) {
+    const fixed = fixedOffsetMs(zone);
+    if (fixed !== null) return new Date(Date.UTC(year, month - 1, day, hour, minute) - fixed);
     try {
       const guess = Date.UTC(year, month - 1, day, hour, minute);
       let candidate = new Date(guess - offsetMs(zone, new Date(guess)));
@@ -315,6 +350,16 @@ function wallTime(zone: string | null, year: number, month: number, day: number,
 
 function todayParts(zone: string | null, now: Date): { year: number; month: number; day: number; weekday: number } {
   if (zone) {
+    const fixed = fixedOffsetMs(zone);
+    if (fixed !== null) {
+      const shifted = new Date(now.getTime() + fixed);
+      return {
+        year: shifted.getUTCFullYear(),
+        month: shifted.getUTCMonth() + 1,
+        day: shifted.getUTCDate(),
+        weekday: shifted.getUTCDay(),
+      };
+    }
     try {
       const parts = new Intl.DateTimeFormat("en-US", {
         timeZone: zone,
@@ -440,7 +485,7 @@ function clock(text: string, now: Date): Date | null {
 
 /** The instant a notice states, or null when it states none this parser understands. */
 export function parseResetAt(text: string, now: Date = new Date()): Date | null {
-  for (const parse of [absolute, relative, calendarClock, clock]) {
+  for (const parse of [absolute, calendarClock, clock, relative]) {
     const parsed = positive(parse(text, now), now);
     if (!parsed) continue;
     // A reset months or years away would park the account forever; try the other formats so a

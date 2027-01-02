@@ -104,11 +104,11 @@ test("handoff toggle detail reflects master switch, handoff state, chain, and ma
   );
   assert.equal(
     handoffToggleDetail("ready", { enabled: true, autoSwitch: true, maxHops: 1 }, []),
-    "On — add accounts in Settings → Quota Relay",
+    "On — add accounts in Settings → Plugins → Quota Relay",
   );
   assert.equal(
     handoffToggleDetail("ready", { enabled: true, autoSwitch: true, maxHops: 0 }, ["codex"]),
-    "On — maximum handoffs is 0 in Settings → Quota Relay",
+    "On — maximum handoffs is 0 in Settings → Plugins → Quota Relay",
   );
   assert.equal(
     handoffToggleDetail("ready", { enabled: true, autoSwitch: true, maxHops: 1 }, ["claude", "codex"]),
@@ -203,6 +203,9 @@ test("all nine Paseo locales validate, resolve plurals, and localize scopes, err
     assert.ok(localizeError("Could not send (TIMEOUT)", t)?.includes("TIMEOUT"), locale);
     assert.equal(localizeError("Sub-agents cannot be handed off", t) !== null, true, locale);
     assert.ok(localizeHistoryDetail("the limit reset early", t), locale);
+    assert.ok(t("settings.modeLabel"), locale);
+    assert.ok(t("settings.modeHint"), locale);
+    assert.ok(t("badge.resumesDue"), locale);
     assert.ok(localizeHistoryDetail("2 replacements archived", t)?.includes("2"), locale);
     assert.equal(localizeHistoryDetail("codex/gpt-5", t), "codex/gpt-5");
     runtime.dispose();
@@ -218,6 +221,18 @@ test("all nine Paseo locales validate, resolve plurals, and localize scopes, err
   const tAr: RelayTranslate = (key, ...args) => arRuntime.t(relayMessages, key, ...args);
   assert.match(tAr("badge.handoff", { provider: "codex" }), /←/);
   arRuntime.dispose();
+
+  const frRuntime = new PluginTranslationRuntime({ getLocale: () => "fr", subscribe: () => () => {} });
+  const tFr: RelayTranslate = (key, ...args) => frRuntime.t(relayMessages, key, ...args);
+  assert.equal(tFr("screen.on"), "Activé");
+  assert.equal(tFr("screen.off"), "Désactivé");
+  frRuntime.dispose();
+
+  const ptRuntime = new PluginTranslationRuntime({ getLocale: () => "pt-BR", subscribe: () => () => {} });
+  const tPt: RelayTranslate = (key, ...args) => ptRuntime.t(relayMessages, key, ...args);
+  assert.equal(tPt("screen.on"), "Ativado");
+  assert.equal(tPt("screen.off"), "Desativado");
+  ptRuntime.dispose();
 });
 
 test("manifest translations and OVERVIEW files cover all nine locales cleanly", () => {
